@@ -566,9 +566,42 @@ function T.refuge(thr, avoidPos)
             if U.segDist(me, cd.pos, m.pos) < m.kill + 10 then seg = seg + 60 end
         end
         local travel = (cd.pos - me).Magnitude
-        local score = minD - travel * 0.4 - seg + cd.bonus
+        
+        
+        local dirPen = 0
+        local mx, mz = cd.pos.X - me.X, cd.pos.Z - me.Z
+        local ml = math.sqrt(mx * mx + mz * mz)
+        if ml > 1 then
+            for _, m in ipairs(thr.mons) do
+                local ax, az = me.X - m.pos.X, me.Z - m.pos.Z
+                local al = math.sqrt(ax * ax + az * az)
+                local reach = math.max(m.vision, m.instant * 1.7 + 12) + 25
+                if al > 0.5 and al < reach then
+                    local dot = (mx * ax + mz * az) / (ml * al)   
+                    local w = (m.chaseMe and 2.2) or (m.chasing and 1.6) or 1
+                    if dot < 0.25 then dirPen = dirPen + (0.25 - dot) * 160 * w end
+                    
+                    if U.flat(cd.pos, m.pos) < al then dirPen = dirPen + 60 * w end
+                end
+            end
+        end
+        local score = minD - travel * 0.4 - seg - dirPen + cd.bonus
         if avoidPos and U.flat(cd.pos, avoidPos) < 50 then score = score - 120 end
         if score > bestScore then best, bestScore, bestMin = cd.pos, score, minD end
+    end
+    if (not best) or bestScore < -40 then
+        
+        local w = thr.worst
+        if not w then
+            for _, m in ipairs(thr.mons) do if not w or (m.dist or 1e9) < (w.dist or 1e9) then w = m end end
+        end
+        if w then
+            local ax, az = me.X - w.pos.X, me.Z - w.pos.Z
+            local al = math.sqrt(ax * ax + az * az)
+            if al < 0.5 then ax, az, al = 1, 0, 1 end
+            best = Vector3.new(me.X + ax / al * 45, me.Y, me.Z + az / al * 45)
+            bestMin = al + 45
+        end
     end
     return best, bestMin
 end
@@ -1337,14 +1370,26 @@ function B.evade(thr)
         task.wait(0.15)
         M.setNoclip(false)
     else
-        M.moveTo(dest, {
-            direct = true,
-            speed = math.min(CFG.Speed * 1.3, 75),
-            stop = 4,
-            abort = function()
-                return T.assess().level == 0 and os.clock() - S.lastDanger > 1.2
-            end,
-        })
+        local tFlee = os.clock()
+        while running and U.alive() and os.clock() - tFlee < 10 do
+            local legStart = os.clock()
+            M.moveTo(dest, {
+                direct = true,
+                speed = math.min(CFG.Speed * 1.3, 75),
+                stop = 4,
+                abort = function()
+                    return (T.assess().level == 0 and os.clock() - S.lastDanger > 1.2) or os.clock() - legStart > 0.6
+                end,
+            })
+            local t2 = T.assess(true)
+            if t2.level == 0 and os.clock() - S.lastDanger > 1.2 then break end
+            if B.panicOn() then break end
+            
+            local nd = T.refuge(t2)
+            if nd then dest = nd end
+            local _, h2 = U.char()
+            if h2 and (h2.Position - dest).Magnitude <= 5 and t2.level < 2 then break end
+        end
     end
 
     
