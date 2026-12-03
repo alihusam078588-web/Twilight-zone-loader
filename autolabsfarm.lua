@@ -1,21 +1,3 @@
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 local genv = (getgenv and getgenv()) or _G
 if genv.__LabsFarm and genv.__LabsFarm.Destroy then
     pcall(genv.__LabsFarm.Destroy)
@@ -39,27 +21,27 @@ local CFG = {
     Enabled = false,          
     Generators = true,
     AutoSkill = true,         
-    Items = true,             
     Capsules = true,          
     SmartDodge = true,
-    EmergencyTP = false,      
-    SkipIntro = true,
     GoElevator = true,
     PanicTP = true,           
     AllowUnsupported = true,  
-    Mode = "Plus",            
+    Mode = "Dash",            
     RazzleSprintOnly = true,  
-    SafeMode = true,          
-    SafeSpeed = 24,           
-    Speed = 24,               
-    Sink = true,              
+    Speed = 20,               
+    Sink = false,             
     SinkDepth = 14,           
     SinkSpeed = 10,           
-    Underground = true,       
-    SinkDrop = 30,           
-    Safety = 1.0,             
-    MaxRisk = 1.2,            
+    Underground = false,     
+    SinkDrop = 0,             
+    Safety = 1.3,            
+    MaxRisk = 1.4,            
     Debug = false,
+    ThroughWalls = false,
+    NoSelfDist = false,
+    SelfDist = 28,
+    NoMachineDist = false,
+    MachineDist = 40,
 }
 
 
@@ -77,11 +59,12 @@ local S = {
     lastDanger = 0,
     patienceFrom = os.clock(),
     lastProgress = os.clock(),
-    skipSent = false,
     speedMul = 1,             
     lastLag = 0,
     cool = {},                
-    stats = { gens = 0, items = 0, caps = 0, flees = 0, tps = 0, misses = 0, lagbacks = 0 },
+    stats = { gens = 0, caps = 0, flees = 0, tps = 0, misses = 0, lagbacks = 0 },
+    panicEscapeRunning = false,
+    pickCooling = 0,
 }
 
 local function bind(signal, fn)
@@ -163,7 +146,7 @@ function U.sprinting()
     return (a and a:IsA("BoolValue") and a.Value) or (b and b:IsA("BoolValue") and b.Value) or false
 end
 
-function U.hover() return not CFG.SafeMode end
+function U.hover() return false end
 
 function U.safety()
     local s = CFG.Safety
@@ -192,7 +175,6 @@ local function tryRequire(path)
 end
 
 local HudPort = tryRequire({ "SharedUtils", "HudPort" })
-local Network = tryRequire({ "SharedUtils", "Network" })
 local GameContext = tryRequire({ "Modules", "Core", "GameContext" })
 local SkillPort = HudPort and HudPort.get("Skillchecks") or nil
 local StopPort = HudPort and HudPort.get("StopGenerator") or nil
@@ -310,15 +292,17 @@ function W.bestSlot(gen)
     return best, bestRank
 end
 
-function W.scanItems(room)
+function W.scanCapsules(room)
     local out = {}
     local f = room and room:FindFirstChild("Items")
     if not f then return out end
     for _, m in ipairs(f:GetChildren()) do
         local pr = m:FindFirstChildWhichIsA("ProximityPrompt", true)
         if pr and pr.Enabled then
-            local cap = m.Name == "ResearchCapsule" or pr:GetAttribute("CapsulePrompt") == true
-            out[#out + 1] = { model = m, prompt = pr, kind = cap and "capsule" or "item", name = m.Name }
+            local isCapsule = m.Name == "ResearchCapsule" or pr:GetAttribute("CapsulePrompt") == true
+            if isCapsule then
+                out[#out + 1] = { model = m, prompt = pr, kind = "capsule", name = m.Name }
+            end
         end
     end
     return out
@@ -335,6 +319,47 @@ end
 function W.elevator()
     local e = workspace:FindFirstChild("Elevators")
     return e and e:FindFirstChild("Elevator") or nil
+end
+
+local fakeElevatorCache, fakeElevatorScanAt = nil, 0
+function W.fakeElevator()
+    if fakeElevatorCache and fakeElevatorCache.Parent then
+        return fakeElevatorCache, true
+    end
+
+    local now = os.clock()
+    if now - fakeElevatorScanAt >= 1 then
+        fakeElevatorScanAt = now
+        fakeElevatorCache = nil
+
+        local roots = {}
+        local elevatorFolder = workspace:FindFirstChild("Elevators")
+        local currentRoom = W.room()
+        if elevatorFolder then roots[#roots + 1] = elevatorFolder end
+        if currentRoom then roots[#roots + 1] = currentRoom end
+        roots[#roots + 1] = workspace
+
+        local names = { "FakeElevator", "Fake Elevator", "ElevatorFake" }
+        for _, root in ipairs(roots) do
+            if root then
+                for _, name in ipairs(names) do
+                    local found = root:FindFirstChild(name, true)
+                    if found then
+                        fakeElevatorCache = found
+                        break
+                    end
+                end
+            end
+            if fakeElevatorCache then break end
+        end
+    end
+
+    if fakeElevatorCache and fakeElevatorCache.Parent then
+        return fakeElevatorCache, true
+    end
+
+    -- Some floors do not expose a separately named fake elevator.
+    return W.elevator(), false
 end
 
 
@@ -430,10 +455,20 @@ function T.read(m, now)
     d.chasing = (c.chasing and c.chasing.Value == true) or m:GetAttribute("Chasing") == true
     d.attacking = m:GetAttribute("Attacking") == true
     d.alerted = m:GetAttribute("Alerted") == true
+
+    local function targetsLocalPlayer(value)
+        if value == nil then return false end
+        if U.isMe(value) then return true end
+        local targetName = tostring(value)
+        return targetName == LP.Name
+            or targetName == tostring(LP.UserId)
+            or targetName == LP.DisplayName
+    end
+
     local ht = m:GetAttribute("DessaHuntTarget") or m:GetAttribute("DessaPreferTarget")
-    d.hunted = ht ~= nil and (tostring(ht) == LP.Name or tostring(ht) == tostring(LP.UserId) or tostring(ht) == LP.DisplayName)
+    d.hunted = targetsLocalPlayer(ht)
     local cv = c.chasingValue and c.chasingValue.Value or nil
-    d.chaseMe = d.hunted or (d.chasing and (cv == nil or U.isMe(cv)))
+    d.chaseMe = d.hunted or (d.chasing and (cv == nil or targetsLocalPlayer(cv)))
     local alarm = m:GetAttribute("DessaAlarmAt")
     if typeof(alarm) == "Vector3" then d.dest = alarm elseif typeof(alarm) == "CFrame" then d.dest = alarm.Position end
     return d
@@ -446,7 +481,7 @@ end
 
 function T.assess(force)
     local now = os.clock()
-    if (not force) and cache and now - cacheT < 0.05 then return cache end
+    if (not force) and cache and now - cacheT < 0.15 then return cache end
     local res = { level = 0, chaseEta = math.huge, minDist = math.huge, mons = {}, leaveGen = false }
     cache, cacheT = res, now
     local c, hrp = U.char()
@@ -472,13 +507,22 @@ function T.assess(force)
                 local eta = math.max(0, dist - d.kill) / math.max(sp, 4)
                 d.eta = eta
                 local toMe = -(d.vx * dx + d.vz * dz) / math.max(dist, 0.1)
+                d.approachSpeed = toMe
                 local lvl = 0
                 local near = dist < (d.instant * sf + 4)
-                if (d.attacking and dist < 34 * sf) or dist < d.kill + 7 or (d.chaseMe and eta < 1.8 * sf)
-                    or (toMe > 7 and dist - d.kill < toMe * 2) then
+                local closingFast = toMe > 3.5 and dist < math.max(70, d.instant * sf + 25)
+                local activeNearby = d.chasing and dist < math.max(58, d.instant * sf + 15)
+
+                if (d.attacking and dist < 38 * sf)
+                    or dist < d.kill + 9
+                    or (d.chaseMe and eta < 3.2 * sf)
+                    or (toMe > 9 and dist - d.kill < toMe * 2.8) then
                     lvl = 3
-                elseif (d.chaseMe and eta < 7 * sf) or near or (d.alerted and dist < d.instant + 25)
-                    or (toMe > 6 and dist - d.kill < toMe * 4.5) then
+                elseif (d.chaseMe and eta < 9 * sf)
+                    or near
+                    or (d.alerted and dist < d.instant * sf + 30)
+                    or closingFast
+                    or activeNearby then
                     lvl = 2
                 elseif d.chaseMe or dist < d.instant + 30
                     or (dist < d.vision * 0.9 * sf and hasLOS(d.pos + Vector3.new(0, 2, 0), mp, ignore)) then
@@ -493,12 +537,41 @@ function T.assess(force)
             res.mons[#res.mons + 1] = d
         end
     end
-    if res.level >= 3 or res.chaseEta < 5.5 * sf then res.leaveGen = true end
+    if res.level >= 3 or res.chaseEta < 7 * sf then res.leaveGen = true end
     if res.level >= 2 then S.lastDanger = now end
     S.threat = res.level
     return res
 end
 
+function T.shouldEvade(thr)
+    if not thr or CFG.NoSelfDist then return false end
+    if thr.level >= 2 then return true end
+
+    for _, m in ipairs(thr.mons or {}) do
+        local dist = m.dist
+        if dist and m.level then -- level exists only for same-floor monsters
+            -- small vision = idle Razzle/Blot, so use a tighter radius
+            local close = (m.vision <= 24) and (m.kill + 6) or CFG.SelfDist
+            if dist <= close then return true end
+            if dist <= 75 and (m.chaseMe or m.chasing or m.attacking or (m.approachSpeed or 0) > 3.5) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+
+function T.nearMachine(pos, mons)
+    if CFG.NoMachineDist then return false end
+    for _, m in ipairs(mons) do
+        if m.level then -- same floor only
+            local r = (m.vision <= 24) and (m.kill + 6) or CFG.MachineDist
+            if U.flat(pos, m.pos) <= r then return true end
+        end
+    end
+    return false
+end
 
 function T.riskAt(pos, mons)
     local r = 0
@@ -534,111 +607,221 @@ function T.nearPoint(pos, mons, extra)
 end
 
 
-function T.refuge(thr, avoidPos)
-    local c, hrp = U.char()
-    if not hrp then return nil end
-    local me = hrp.Position
-    local cands = {}
-    local function add(p, bonus) cands[#cands + 1] = { pos = p, bonus = bonus or 0 } end
-    local room = W.room()
-    if room then
-        local wf = room:FindFirstChild("Waypoints")
-        if wf then
-            for _, w in ipairs(wf:GetChildren()) do
-                if w:IsA("BasePart") then add(w.Position + Vector3.new(0, 3, 0)) end
+function T.escapeRouteRisk(from, to, mons, speed)
+    local move = Vector3.new(to.X - from.X, 0, to.Z - from.Z)
+    local distance = move.Magnitude
+    if distance < 0.1 then return 0, 0, 0 end
+
+    speed = math.max(14, speed or 24)
+    local travelTime = math.clamp(distance / speed, 0.2, 3.5)
+    local playerVelocity = move.Unit * speed
+    local minEndDistance = math.huge
+    local minGap = math.huge
+    local risk = 0
+    local fromFlat = Vector3.new(from.X, 0, from.Z)
+
+    for _, m in ipairs(mons) do
+        local monsterPos = Vector3.new(m.pos.X, 0, m.pos.Z)
+        local relative = monsterPos - fromFlat
+        local monsterVelocity = Vector3.new(m.vx or 0, 0, m.vz or 0)
+
+        -- If the monster is targeting this player but its replicated velocity is
+        -- stale, estimate its movement toward the player's current position.
+        if m.chaseMe and monsterVelocity.Magnitude < 2 then
+            local towardPlayer = fromFlat - monsterPos
+            if towardPlayer.Magnitude > 0.1 then
+                monsterVelocity = towardPlayer.Unit * math.max(m.run or 18, 18)
             end
         end
-        local gens = W.scanGens(room)
-        for _, g in ipairs(gens) do
-            local s = g.slots[1]
-            local p = s and W.slotStand(g, s)
-            if p then add(p) end
+        if monsterVelocity.Magnitude > 45 then
+            monsterVelocity = monsterVelocity.Unit * 45
+        end
+
+        local relativeVelocity = monsterVelocity - playerVelocity
+        local rv2 = relativeVelocity:Dot(relativeVelocity)
+        local closestTime = 0
+        if rv2 > 0.01 then
+            closestTime = math.clamp(-relative:Dot(relativeVelocity) / rv2, 0, travelTime)
+        end
+
+        local closest = (relative + relativeVelocity * closestTime).Magnitude
+        local finish = (relative + relativeVelocity * travelTime).Magnitude
+        minGap = math.min(minGap, closest)
+        minEndDistance = math.min(minEndDistance, finish)
+
+        local safeRadius = math.max((m.kill or 4) + 12, (m.instant or 30) * 0.85 + 8)
+        if m.attacking then safeRadius = math.max(safeRadius, 42) end
+
+        if closest < safeRadius then
+            risk = risk + (safeRadius - closest) * 9 + 100
+        end
+        if finish < safeRadius + 16 then
+            risk = risk + (safeRadius + 16 - finish) * 5 + 45
+        end
+        if m.hunted and finish < safeRadius + 24 then
+            risk = risk + 100
+        end
+        if m.dest then
+            local alarmDistance = U.flat(to, m.dest)
+            if alarmDistance < 38 then
+                risk = risk + (38 - alarmDistance) * 3
+            end
         end
     end
-    local best, bestScore, bestMin = nil, -1e9, 0
-    for _, cd in ipairs(cands) do
-        local minD = 1e9
-        local seg = 0
-        for _, m in ipairs(thr.mons) do
-            local d1, d2 = U.flat(cd.pos, m.pos), U.flat(cd.pos, m.pred or m.pos)
-            if d1 < minD then minD = d1 end
-            if d2 < minD then minD = d2 end
-            if U.segDist(me, cd.pos, m.pos) < m.kill + 10 then seg = seg + 60 end
+
+    if minEndDistance == math.huge then minEndDistance = 500 end
+    if minGap == math.huge then minGap = 500 end
+    return risk, minEndDistance, minGap
+end
+
+function T.refuge(thr, avoidPos)
+    local _, hrp = U.char()
+    if not hrp then return nil end
+
+    local me = hrp.Position
+    local cands = {}
+    local floorParams = RaycastParams.new()
+    floorParams.FilterType = Enum.RaycastFilterType.Exclude
+    floorParams.RespectCanCollide = true
+    floorParams.FilterDescendantsInstances = { LP.Character }
+    local function add(pos, bonus)
+        -- through walls: never pick a spot with no floor under it (outside the map)
+        if CFG.ThroughWalls and typeof(pos) == "Vector3"
+            and not workspace:Raycast(pos + Vector3.new(0, 2, 0), Vector3.new(0, -14, 0), floorParams) then
+            return
         end
-        local travel = (cd.pos - me).Magnitude
-        
-        
-        local dirPen = 0
-        local mx, mz = cd.pos.X - me.X, cd.pos.Z - me.Z
-        local ml = math.sqrt(mx * mx + mz * mz)
-        if ml > 1 then
-            for _, m in ipairs(thr.mons) do
-                local ax, az = me.X - m.pos.X, me.Z - m.pos.Z
-                local al = math.sqrt(ax * ax + az * az)
-                local reach = math.max(m.vision, m.instant * 1.7 + 12) + 25
-                if al > 0.5 and al < reach then
-                    local dot = (mx * ax + mz * az) / (ml * al)   
-                    local w = (m.chaseMe and 2.2) or (m.chasing and 1.6) or 1
-                    if dot < 0.25 then dirPen = dirPen + (0.25 - dot) * 160 * w end
-                    
-                    if U.flat(cd.pos, m.pos) < al then dirPen = dirPen + 60 * w end
+        if typeof(pos) == "Vector3" then
+            cands[#cands + 1] = { pos = pos, bonus = bonus or 0 }
+        end
+    end
+
+    -- Generate wide radial escape directions away from the player's current position.
+    local escapeRadii = { 24, 36, 50, 65 }
+    for direction = 0, 15 do
+        local angle = (math.pi * 2 * direction) / 16
+        local dx, dz = math.cos(angle), math.sin(angle)
+        for _, radius in ipairs(escapeRadii) do
+            add(Vector3.new(me.X + dx * radius, me.Y, me.Z + dz * radius), 0)
+        end
+    end
+
+    local escapeSpeed = math.clamp((CFG.Speed or 20) * 1.05 * (S.speedMul or 1), 14, 20)
+    local best, bestScore = nil, -math.huge
+
+    for _, candidate in ipairs(cands) do
+        local distance = U.flat(candidate.pos, me)
+        if distance > 6 then
+            local routeRisk, endDistance, closestDistance = T.escapeRouteRisk(me, candidate.pos, thr.mons, escapeSpeed)
+            
+            -- Hard filter: Discard any route where the closest approach to a Twisted is unsafe
+            if routeRisk == 0 and closestDistance > 16 then
+                local score = endDistance * 2.5 + closestDistance * 0.5 - distance * 0.15
+
+                if avoidPos and U.flat(candidate.pos, avoidPos) < 28 then
+                    score = -math.huge
+                end
+
+                if score > bestScore then
+                    best = candidate.pos
+                    bestScore = score
                 end
             end
         end
-        local score = minD - travel * 0.4 - seg - dirPen + cd.bonus
-        if avoidPos and U.flat(cd.pos, avoidPos) < 50 then score = score - 120 end
-        if score > bestScore then best, bestScore, bestMin = cd.pos, score, minD end
     end
-    if (not best) or bestScore < -40 then
-        
-        local w = thr.worst
-        if not w then
-            for _, m in ipairs(thr.mons) do if not w or (m.dist or 1e9) < (w.dist or 1e9) then w = m end end
-        end
-        if w then
-            local ax, az = me.X - w.pos.X, me.Z - w.pos.Z
-            local al = math.sqrt(ax * ax + az * az)
-            if al < 0.5 then ax, az, al = 1, 0, 1 end
-            best = Vector3.new(me.X + ax / al * 45, me.Y, me.Z + az / al * 45)
-            bestMin = al + 45
+
+    -- If every route is risky, choose the least dangerous reachable direction
+    -- rather than standing still while a Twisted closes in.
+    if not best then
+        for _, candidate in ipairs(cands) do
+            local routeRisk, endDistance, closestDistance = T.escapeRouteRisk(me, candidate.pos, thr.mons, escapeSpeed)
+            local score = endDistance * 1.5 + closestDistance * 0.2 - routeRisk * 50
+            if avoidPos and U.flat(candidate.pos, avoidPos) < 28 then
+                score = -math.huge
+            end
+            if score > bestScore then
+                best = candidate.pos
+                bestScore = score
+            end
         end
     end
-    return best, bestMin
+
+    return best
 end
 
 
 
-
-local B = {}   
+local B = {}
 local M = {}
 local noclipOn, ncStore = false, {}
+local ncAddedConn
 
 function M.setNoclip(on)
+    if noclipOn == on then return end
     noclipOn = on
-    if not on then
-        for p, orig in pairs(ncStore) do
-            if p.Parent then p.CanCollide = orig end
+
+    if on then
+        local char = LP.Character
+        if not char then
+            noclipOn = false
+            return
+        end
+
+        local function disablePart(part)
+            if part:IsA("BasePart") and ncStore[part] == nil then
+                ncStore[part] = part.CanCollide
+                if part.CanCollide then
+                    part.CanCollide = false
+                end
+            end
+        end
+
+        for _, part in ipairs(char:GetDescendants()) do
+            disablePart(part)
+        end
+        ncAddedConn = char.DescendantAdded:Connect(disablePart)
+    else
+        if ncAddedConn then
+            ncAddedConn:Disconnect()
+            ncAddedConn = nil
+        end
+        for part, original in pairs(ncStore) do
+            if part.Parent then
+                part.CanCollide = original
+            end
         end
         table.clear(ncStore)
     end
 end
 
-bind(RunService.Stepped, function()
-    if not noclipOn then return end
-    local c = LP.Character
-    if not c then return end
-    for _, p in ipairs(c:GetDescendants()) do
-        if p:IsA("BasePart") and p.CanCollide then
-            ncStore[p] = true
-            p.CanCollide = false
+
+
+
+
+
+local wallStore, wallConn = {}, nil
+
+function M.setWalls(on)
+    CFG.ThroughWalls = on
+    if on and not wallConn then
+        wallConn = RunService.Stepped:Connect(function()
+            local char = LP.Character
+            if not char then return end
+            for _, p in ipairs(char:GetDescendants()) do
+                if p:IsA("BasePart") and p.CanCollide then
+                    wallStore[p] = true
+                    p.CanCollide = false
+                end
+            end
+        end)
+    elseif not on and wallConn then
+        wallConn:Disconnect()
+        wallConn = nil
+        for p in pairs(wallStore) do
+            if p.Parent then p.CanCollide = true end
         end
+        table.clear(wallStore)
     end
-end)
-
-
-
-
-
+end
 
 M.sunk = nil
 M.g0 = nil
@@ -646,16 +829,17 @@ M.g0 = nil
 function M.lagback(kind)
     S.stats.lagbacks = S.stats.lagbacks + 1
     S.lastLag = os.clock()
-    S.speedMul = math.max(0.4, S.speedMul * 0.75)
+    -- Reduce speed after a server correction and recover gradually.
+    S.speedMul = math.max(0.55, S.speedMul * 0.70)
     if S.underground and (CFG.SinkDrop or 0) > 0 then
-        CFG.SinkDrop = math.floor(CFG.SinkDrop * 0.5)   
+        CFG.SinkDrop = math.floor(CFG.SinkDrop * 0.5)
     end
     U.log("lag-back detected:", kind, "speedMul", S.speedMul, "drop", CFG.SinkDrop)
 end
 
 bind(RunService.Heartbeat, function(dt)
     if S.speedMul < 1 and os.clock() - S.lastLag > 6 then
-        S.speedMul = math.min(1, S.speedMul + 0.08 * dt)   
+        S.speedMul = math.min(1, S.speedMul + 0.05 * dt)
     end
     local s = M.sunk
     if not s or not s.hrp.Parent then return end
@@ -801,150 +985,150 @@ function M.moveTo(dest, opts)
     opts = opts or {}
     local char, hrp, hum = U.char()
     if not hrp then return "failed" end
+
     local stop = opts.stop or 3
     local speed = opts.speed or CFG.Speed
     local mode = opts.mode or CFG.Mode
-    if CFG.SafeMode then
-        speed = math.min(speed, CFG.SafeSpeed)
-        if mode == "Teleport" then mode = "Plus" end
-    end
-    if opts.direct and mode == "Walk" then mode = "Dash" end
+    -- Cap client movement; the adaptive multiplier lowers it after corrections.
+    speed = math.clamp(speed, 12, 20)
 
     if (hrp.Position - dest).Magnitude <= stop then return "arrived" end
 
-    if mode == "Teleport" then
-        M.setNoclip(true)
-        hrp.CFrame = CFrame.new(dest)
-        hrp.AssemblyLinearVelocity = Vector3.zero
-        task.wait(0.05)
-        M.setNoclip(false)
-        return "arrived"
-    end
-
     local off = M.groundOffset(hrp, char)
-    local points = nil
-    if not opts.direct then
-        local wps = M.path(hrp.Position, dest)
-        if wps then
-            points = {}
-            for i = 2, #wps do
-                local p = wps[i].Position + Vector3.new(0, off, 0)
-                if wps[i].Action == Enum.PathWaypointAction.Jump then p = p + Vector3.new(0, 0.5, 0) end
-                points[#points + 1] = p
+    local points
+    if not (opts.direct or CFG.ThroughWalls) then
+        -- Route all normal modes through the navigation mesh, not straight through walls.
+        local waypoints = M.path(hrp.Position, dest)
+        if not waypoints then return "blocked" end
+        points = {}
+        for i = 2, #waypoints do
+            local point = waypoints[i].Position + Vector3.new(0, off, 0)
+            if waypoints[i].Action == Enum.PathWaypointAction.Jump then
+                point = point + Vector3.new(0, 0.5, 0)
             end
+            points[#points + 1] = point
+        end
+        if #points == 0 then
+            points[1] = dest
+        else
             points[#points] = dest
         end
+    else
+        points = { dest }
     end
-    local straight = points == nil
-    if straight then points = { dest } end
 
-    
-    
     if opts.precheck and CFG.SmartDodge then
-        local mons = T.assess().mons
-        local prev = hrp.Position
-        for _, p in ipairs(points) do
-            for _, m in ipairs(mons) do
-                local lim = math.max(m.instant * U.safety() * 0.8, m.kill + 14)
-                if U.segDist(prev, p, m.pos) < lim or U.segDist(prev, p, m.pred or m.pos) < lim then
+        local monsters = T.assess().mons
+        local previous = hrp.Position
+        for _, point in ipairs(points) do
+            for _, monster in ipairs(monsters) do
+                local limit = math.max(monster.instant * U.safety() * 0.8, monster.kill + 14)
+                if U.segDist(previous, point, monster.pos) < limit
+                    or U.segDist(previous, point, monster.pred or monster.pos) < limit then
                     return "blocked"
                 end
             end
-            prev = p
+            previous = point
         end
     end
 
     local result = "arrived"
-    if mode == "Dash" or mode == "Plus" or straight then M.setNoclip(true) end
-    local lastCheck, lastPos, lastPosT = 0, hrp.Position, os.clock()
-    local idx = 1
-    local expect = nil   
+    local lastCheck = 0
+    local lastPos = hrp.Position
+    local lastPosT = os.clock()
+    local index = 1
+    local expectedPosition
 
-    while idx <= #points and running do
+    while index <= #points and running do
         if not U.alive() then result = "aborted"; break end
         char, hrp, hum = U.char()
         if not hrp then result = "failed"; break end
+
         local now = os.clock()
         if opts.abort and opts.abort() then result = "aborted"; break end
-        local pos = hrp.Position
-        if expect and (pos - expect).Magnitude > 7 then
-            
-            M.lagback("dash")
-            task.wait(0.15)
+        local position = hrp.Position
+
+        if expectedPosition and (position - expectedPosition).Magnitude > 4.0 then
+            M.lagback("movement correction")
+            task.wait(0.22)
             char, hrp, hum = U.char()
             if not hrp then result = "failed"; break end
-            pos = hrp.Position
+            position = hrp.Position
         end
-        expect = nil
-        local target = points[idx]
-        local finalPoint = idx == #points
-        local delta = target - pos
-        local dist = delta.Magnitude
+        expectedPosition = nil
 
-        if finalPoint and dist <= stop then break end
-        if (not finalPoint) and dist <= 3.5 then
-            idx = idx + 1
+        local target = points[index]
+        local isFinal = index == #points
+        local delta = target - position
+        local distance = delta.Magnitude
+
+        if isFinal and distance <= stop then
+            break
+        elseif not isFinal and distance <= 3.5 then
+            index = index + 1
         else
             if opts.guard and now - lastCheck > 0.2 then
                 lastCheck = now
-                local ahead = pos + (dist > 0.1 and delta.Unit or Vector3.zero) * math.min(dist, 14)
+                local ahead = position + (distance > 0.1 and delta.Unit or Vector3.zero) * math.min(distance, 10)
                 if opts.guard(ahead) then result = "blocked"; break end
             end
-            if mode == "Walk" and not straight then
+
+            if mode == "Walk" then
                 hum:MoveTo(target)
-                task.wait(0.1)
+                task.wait(0.12)
             elseif mode == "Plus" then
-                
-                local sp = math.max(4, speed * S.speedMul)
-                local chunk = math.min(dist, sp * 0.3)
+                local moveSpeed = math.max(4, math.min(20, speed * S.speedMul))
+                local chunk = math.min(distance, moveSpeed * 0.18)
                 if chunk > 0.05 then
-                    local npos = pos + delta.Unit * chunk
-                    local flatDir = Vector3.new(delta.X, 0, delta.Z)
-                    local ncf = flatDir.Magnitude > 0.05 and CFrame.new(npos, npos + flatDir) or (CFrame.new(npos) * (hrp.CFrame - hrp.CFrame.Position))
-                    local dur = chunk / sp
-                    expect = npos
-                    local tw = TweenService:Create(hrp, TweenInfo.new(dur, Enum.EasingStyle.Linear), { CFrame = ncf })
-                    tw:Play()
-                    task.wait(dur + 0.02)
-                    pcall(function() tw:Cancel() end)
-                    hrp.AssemblyLinearVelocity = Vector3.zero
+                    local nextPosition = position + delta.Unit * chunk
+                    local flatDirection = Vector3.new(delta.X, 0, delta.Z)
+                    local nextCFrame = flatDirection.Magnitude > 0.05
+                        and CFrame.new(nextPosition, nextPosition + flatDirection)
+                        or (CFrame.new(nextPosition) * (hrp.CFrame - hrp.CFrame.Position))
+                    local duration = chunk / moveSpeed
+                    expectedPosition = nextPosition
+                    local tween = TweenService:Create(
+                        hrp,
+                        TweenInfo.new(duration, Enum.EasingStyle.Linear),
+                        { CFrame = nextCFrame }
+                    )
+                    tween:Play()
+                    task.wait(duration + 0.02)
+                    pcall(function() tween:Cancel() end)
                 else
                     task.wait(0.05)
                 end
             else
                 local dt = RunService.Heartbeat:Wait()
-                local step = math.min(dist, speed * S.speedMul * math.min(dt, 0.05))
-                if dist > 0.01 then
-                    local npos = pos + delta.Unit * step
-                    expect = npos
-                    local flatDir = Vector3.new(delta.X, 0, delta.Z)
-                    if flatDir.Magnitude > 0.05 then
-                        hrp.CFrame = CFrame.new(npos, npos + flatDir)
+                local step = math.min(distance, math.min(20, speed * S.speedMul) * math.min(dt, 0.1))
+                if distance > 0.01 then
+                    local nextPosition = position + delta.Unit * step
+                    expectedPosition = nextPosition
+                    local flatDirection = Vector3.new(delta.X, 0, delta.Z)
+                    if flatDirection.Magnitude > 0.05 then
+                        hrp.CFrame = CFrame.new(nextPosition, nextPosition + flatDirection)
                     else
-                        hrp.CFrame = CFrame.new(npos) * (hrp.CFrame - hrp.CFrame.Position)
+                        hrp.CFrame = CFrame.new(nextPosition) * (hrp.CFrame - hrp.CFrame.Position)
                     end
-                    hrp.AssemblyLinearVelocity = Vector3.zero
                 end
             end
-            if now - lastPosT > 1.2 then
-                if (hrp.Position - lastPos).Magnitude < 1 then
-                    if not straight and mode ~= "Dash" then
-                        straight = true
-                        points = { dest }
-                        idx = 1
-                        M.setNoclip(true)
-                    else
-                        result = "failed"
-                        break
-                    end
+
+            -- Do not fall back to straight-line noclip when a waypoint is blocked.
+            if now - lastPosT > 2 then
+                if (hrp.Position - lastPos).Magnitude < 0.5 then
+                    result = "blocked"
+                    break
                 end
-                lastPos, lastPosT = hrp.Position, now
+                lastPos = hrp.Position
+                lastPosT = now
             end
         end
     end
+
     M.setNoclip(false)
     return result
 end
+
 
 
 
@@ -1027,13 +1211,15 @@ function A.doGen(obj, abortMove, shouldLeave)
     else
         setStatus("Going to generator")
         local careful = os.clock() - S.patienceFrom < 15
-        r = M.moveTo(stand, { stop = 1.8, abort = abortMove, guard = obj.guard, precheck = careful })
+        local checkRoute = not (CFG.NoSelfDist or CFG.NoMachineDist)
+        r = M.moveTo(stand, { stop = 1.8, abort = abortMove, guard = checkRoute and obj.guard or nil, precheck = checkRoute and careful })
         if r == "blocked" then
             if U.hover() and CFG.Underground and CFG.SmartDodge then
                 r = M.tunnel(stand)
             else
-                setStatus("Waiting for Twisted to pass the generator")
-                task.wait(0.6)
+                -- Back off this generator instead of recomputing its route every tick.
+                S.cool[gen.model] = os.clock() + 4.0
+                setStatus("Waiting for Twisted to move")
                 return "failed"
             end
         end
@@ -1053,7 +1239,7 @@ function A.doGen(obj, abortMove, shouldLeave)
         end
         if not U.alive() then return "aborted" end
         local thr = T.assess()
-        if CFG.SmartDodge and shouldLeave(thr) then
+        if CFG.SmartDodge and (shouldLeave(thr) or T.nearMachine(stand, thr.mons)) then
             if A.engaged(gen) then A.leave(gen.model) end
             return "aborted"
         end
@@ -1089,21 +1275,27 @@ function A.doGen(obj, abortMove, shouldLeave)
     return "aborted"
 end
 
-function A.doItem(obj, abortMove)
+function A.doCapsule(obj, abortMove)
     local pr = obj.prompt
     local p = U.promptPos(pr)
     if not p then return "failed" end
-    setStatus(obj.kind == "capsule" and "Collecting capsule" or ("Collecting " .. obj.name))
+    setStatus("Collecting capsule")
     local stop = math.max(2.5, (pr.MaxActivationDistance or 6) - 2.2)
-    local r = M.moveTo(p, { stop = stop, abort = abortMove, guard = obj.guard, precheck = true })
+    local r = M.moveTo(p, { stop = stop, abort = abortMove, guard = (not CFG.NoSelfDist) and obj.guard or nil, precheck = not CFG.NoSelfDist })
     if r == "blocked" then S.cool[obj.key or pr] = os.clock() + 6 end
     if r ~= "arrived" then return r == "aborted" and "aborted" or "failed" end
+    if CFG.SmartDodge and T.shouldEvade(T.assess(true)) then
+        return "aborted"
+    end
     for _ = 1, 3 do
         if not pr.Parent then break end
+        if CFG.SmartDodge and T.shouldEvade(T.assess()) then
+            return "aborted"
+        end
         A.fire(pr)
-        task.wait(0.25)
+        task.wait(0.2)
     end
-    if obj.kind == "capsule" then S.stats.caps = S.stats.caps + 1 else S.stats.items = S.stats.items + 1 end
+    S.stats.caps = S.stats.caps + 1
     return "done"
 end
 
@@ -1210,13 +1402,6 @@ end
 
 
 
-local function itemBase(o)
-    if o.kind == "capsule" then return 55 end
-    if o.name == "ExtractionSpeedCandy" then return 40 end
-    if o.name == "Tape" then return 28 end
-    return 22
-end
-
 function B.pickObjective(thr, room)
     local c, hrp = U.char()
     if not hrp then return nil end
@@ -1225,13 +1410,29 @@ function B.pickObjective(thr, room)
     local sf = CFG.MaxRisk + math.min(1.8, math.max(0, (os.clock() - S.patienceFrom - 12) / 15) * 0.5)
     local cands = {}
     S.pickSkipped = 0
+    S.pickCooling = 0
+    local now = os.clock()
 
     local function consider(o, pos, base, maxDist, allowUnder)
         local dist = (pos - me).Magnitude
         if maxDist and dist > maxDist then return end
         local ck = o.key or o.prompt or o.gen
-        if ck and S.cool[ck] and S.cool[ck] > os.clock() and not allowUnder then return end
+        if ck and S.cool[ck] and S.cool[ck] > now then
+            local canUseUnderground = allowUnder and U.hover() and CFG.Underground and CFG.SmartDodge
+            if not canUseUnderground then
+                S.pickCooling = S.pickCooling + 1
+                return
+            end
+        end
         local risk = math.max(T.riskAt(pos, mons), T.riskAt((pos + me) * 0.5, mons) * 0.7)
+        if o.kind == "gen" then
+            if CFG.NoMachineDist then
+                risk = 0
+            elseif CFG.SmartDodge and T.nearMachine(pos, mons) then
+                S.pickSkipped = S.pickSkipped + 1
+                return
+            end
+        end
         if risk > sf then
             
             if allowUnder and U.hover() and CFG.Underground and CFG.SmartDodge then
@@ -1264,14 +1465,12 @@ function B.pickObjective(thr, room)
             end
         end
     end
-    if CFG.Items or CFG.Capsules then
-        for _, it in ipairs(W.scanItems(room)) do
-            if (it.kind == "capsule" and CFG.Capsules) or (it.kind == "item" and CFG.Items) then
-                local p = U.promptPos(it.prompt)
-                if p then
-                    it.key = it.model
-                    consider(it, p, itemBase(it), it.kind == "capsule" and 130 or 75)
-                end
+    if CFG.Capsules then
+        for _, capsule in ipairs(W.scanCapsules(room)) do
+            local p = U.promptPos(capsule.prompt)
+            if p then
+                capsule.key = capsule.model
+                consider(capsule, p, 130, 130)
             end
         end
     end
@@ -1344,63 +1543,101 @@ end
 
 function B.evade(thr)
     S.stats.flees = S.stats.flees + 1
-    setStatus("Evading Twisted")
-    local c, hrp = U.char()
+    setStatus("Evading Twisted - calculating safest route")
+
+    local _, hrp = U.char()
     if not hrp then return end
-    local model = A.currentEngagedModel()
-    if model then A.leave(model) end
-    thr = T.assess(true)
 
-    
-    if U.hover() and CFG.Sink and thr.chaseEta < math.huge then
-        B.hideUnderground()
-        return
-    end
+    local engaged = A.currentEngagedModel()
+    if engaged then A.leave(engaged) end
 
-    local dest, minD = T.refuge(thr)
-    if not dest then task.wait(0.2) return end
+    local clearSince = nil
+    local lastDestination = nil
+    local rejectedDestination = nil
+    local escapeSpeed = math.clamp((CFG.Speed or 20) * 1.05 * (S.speedMul or 1), 14, 20)
 
-    local emergency = not CFG.SafeMode and thr.level >= 3 and CFG.EmergencyTP and CFG.Mode == "Teleport"
-        and (thr.chaseEta < 2.2 or thr.minDist < 17)
-    if emergency then
-        S.stats.tps = S.stats.tps + 1
-        M.setNoclip(true)
-        hrp.CFrame = CFrame.new(dest)
-        hrp.AssemblyLinearVelocity = Vector3.zero
-        task.wait(0.15)
-        M.setNoclip(false)
-    else
-        local tFlee = os.clock()
-        while running and U.alive() and os.clock() - tFlee < 10 do
-            local legStart = os.clock()
-            M.moveTo(dest, {
-                direct = true,
-                speed = math.min(CFG.Speed * 1.3, 75),
-                stop = 4,
-                abort = function()
-                    return (T.assess().level == 0 and os.clock() - S.lastDanger > 1.2) or os.clock() - legStart > 0.6
-                end,
-            })
-            local t2 = T.assess(true)
-            if t2.level == 0 and os.clock() - S.lastDanger > 1.2 then break end
-            if B.panicOn() then break end
-            
-            local nd = T.refuge(t2)
-            if nd then dest = nd end
-            local _, h2 = U.char()
-            if h2 and (h2.Position - dest).Magnitude <= 5 and t2.level < 2 then break end
+    -- Escape uses normal collision and navigation; it does not depend on floor traps.
+    M.setNoclip(false)
+
+    local ok, err = pcall(function()
+        while running and U.alive() and not B.panicOn() do
+            local liveThreat = T.assess(true)
+            local now = os.clock()
+            local threatActive = T.shouldEvade(liveThreat)
+
+            if not threatActive then
+                clearSince = clearSince or now
+                if now - clearSince >= 1.8 then
+                    break
+                end
+            else
+                clearSince = nil
+            end
+
+            local destination = lastDestination
+            if not destination
+                or T.nearPoint(destination, liveThreat.mons, 4)
+                or T.riskAt(destination, liveThreat.mons) > math.max(2.5, CFG.MaxRisk * 1.8) then
+                destination = T.refuge(liveThreat, rejectedDestination)
+                lastDestination = destination
+            end
+
+            if destination then
+                setStatus("Evading Twisted - following safe route")
+                local moveResult = M.moveTo(destination, {
+                    mode = "Dash",
+                    speed = escapeSpeed,
+                    stop = 4,
+                    guard = function(ahead)
+                        local t = T.assess()
+                        local _, root = U.char()
+                        if not root then return true end
+                        local there = T.riskAt(ahead, t.mons)
+                        return there > math.max(3.5, CFG.MaxRisk * 2)
+                            and there > T.riskAt(root.Position, t.mons) + 0.5
+                    end,
+                    abort = function()
+                        return not running or not U.alive() or B.panicOn()
+                    end,
+                })
+
+                if moveResult == "blocked" or moveResult == "failed" then
+                    -- Remember this failed direction so the next plan chooses another one.
+                    rejectedDestination = destination
+                    lastDestination = nil
+                    -- Path failed: walk directly away from the nearest Twisted.
+                    local _, root, hum = U.char()
+                    local nearest
+                    for _, m in ipairs(liveThreat.mons) do
+                        if m.dist and (not nearest or m.dist < nearest.dist) then nearest = m end
+                    end
+                    if root and nearest then
+                        local away = Vector3.new(root.Position.X - nearest.pos.X, 0, root.Position.Z - nearest.pos.Z)
+                        if away.Magnitude > 0.1 then
+                            hum:MoveTo(root.Position + away.Unit * 20)
+                        end
+                    end
+                    task.wait(0.3)
+                elseif moveResult == "arrived" then
+                    rejectedDestination = nil
+                    lastDestination = nil
+                    task.wait(0.08)
+                elseif moveResult == "aborted" then
+                    lastDestination = nil
+                    task.wait(0.06)
+                else
+                    lastDestination = nil
+                    task.wait(0.12)
+                end
+            else
+                setStatus("Evading Twisted - searching for an opening")
+                task.wait(0.12)
+            end
         end
-    end
+    end)
 
-    
-    local t0 = os.clock()
-    while running and os.clock() - t0 < 12 do
-        local t = T.assess(true)
-        if t.level == 0 and os.clock() - S.lastDanger > 1.5 then break end
-        if t.level >= 3 then return end 
-        setStatus("Waiting for it to leave")
-        task.wait(0.15)
-    end
+    M.setNoclip(false)
+    if not ok then U.log("escape error", err) end
 end
 
 function B.panicOn()
@@ -1409,30 +1646,49 @@ end
 
 
 function B.panicEscape()
-    local el = W.elevator()
-    local p = el and U.posOf(el)
+    if S.panicEscapeRunning then return true end
+
     local _, hrp = U.char()
-    if not p or not hrp then return false end
+    if not hrp then return false end
+
     local model = A.currentEngagedModel()
     if model then A.leave(model) end
-    local dest = p + Vector3.new(0, 3, 0)
-    if (hrp.Position - dest).Magnitude > 8 then
-        setStatus("PANIC - teleporting to elevator")
-        M.setNoclip(true)
-        hrp.CFrame = CFrame.new(dest)
-        hrp.AssemblyLinearVelocity = Vector3.zero
-        task.wait(0.25)
-        if (hrp.Position - dest).Magnitude > 25 then
-            
-            M.lagback("panic")
-            M.moveTo(dest, { stop = 4, direct = true, speed = 70 })
-        end
-        M.setNoclip(false)
-        S.stats.tps = S.stats.tps + 1
-    end
-    setStatus("PANIC - in elevator")
+
+    S.panicEscapeRunning = true
+    task.spawn(function()
+        local ok, err = pcall(function()
+            while running and U.alive() and B.panicOn() do
+                local elevator, isFake = W.fakeElevator()
+                local position = elevator and U.posOf(elevator)
+                local _, currentRoot = U.char()
+                if not currentRoot then break end
+
+                if not position then
+                    setStatus("PANIC - elevator not found")
+                    task.wait(0.35)
+                elseif (currentRoot.Position - position).Magnitude > 5 then
+                    setStatus(isFake and "PANIC - teleporting to fake elevator" or "PANIC - teleporting to elevator")
+                    local char = LP.Character
+                    if char then
+                        currentRoot.AssemblyLinearVelocity = Vector3.zero
+                        char:PivotTo(CFrame.new(position + Vector3.new(0, 3, 0)))
+                        S.stats.tps = S.stats.tps + 1
+                    end
+                    task.wait(0.35)
+                else
+                    setStatus(isFake and "PANIC - at fake elevator" or "PANIC - at elevator")
+                    task.wait(0.35)
+                end
+            end
+        end)
+
+        S.panicEscapeRunning = false
+        if not ok then U.log("panic escape error", err) end
+    end)
+
     return true
 end
+
 
 function B.tick()
     if not CFG.Enabled then setStatus("Paused"); return end
@@ -1442,12 +1698,7 @@ function B.tick()
         S.patienceFrom = os.clock()
         if st == "intro" then
             setStatus("Labs intro...")
-            if CFG.SkipIntro and Info and Info:GetAttribute("LabsIntroSkippable") == true and not S.skipSent and Network then
-                S.skipSent = true
-                task.delay(0.6, function() pcall(function() Network:Post("LabsIntroSkip") end) end)
-            end
         else
-            S.skipSent = false
             setStatus(st == "notlabs" and "Not in Labs" or "Waiting for floor")
         end
         return
@@ -1460,17 +1711,17 @@ function B.tick()
     end
 
     local room = W.room()
-    local thr = T.assess(true)
-    if CFG.SmartDodge and thr.level >= 2 then
+    local thr = T.assess()
+    if CFG.SmartDodge and T.shouldEvade(thr) then
         B.evade(thr)
         return
     end
 
     local obj, gensDone = B.pickObjective(thr, room)
     local abortMove = function()
-        return B.panicOn() or (CFG.SmartDodge and T.assess().level >= 2)
+        return B.panicOn() or (CFG.SmartDodge and T.shouldEvade(T.assess()))
     end
-    local shouldLeave = function(t) return B.panicOn() or t.leaveGen end
+    local shouldLeave = function(t) return B.panicOn() or (not CFG.NoSelfDist and (t.leaveGen or T.shouldEvade(t))) end
 
     if obj then
         S.patienceFrom = os.clock()
@@ -1479,7 +1730,7 @@ function B.tick()
         if obj.kind == "gen" then
             r = A.doGen(obj, abortMove, shouldLeave)
         else
-            r = A.doItem(obj, abortMove)
+            r = A.doCapsule(obj, abortMove)
         end
         U.log("objective", obj.kind, r)
         if r == "failed" then task.wait(0.5) end
@@ -1491,12 +1742,17 @@ function B.tick()
         if not A.doExit(abortMove) then setStatus("Done - idle") end
         task.wait(0.3)
     else
-        setStatus(thr.level >= 1 and "Waiting - area unsafe" or ((S.pickSkipped or 0) > 0 and ("Waiting - " .. S.pickSkipped .. " target(s) too risky") or "Searching..."))
-        if thr.level >= 1 and thr.minDist and thr.minDist < 60 and CFG.SmartDodge then
-            local rp = T.refuge(thr)
-            if rp then M.moveTo(rp, { stop = 3, abort = abortMove, direct = true }) end
+        if (S.pickCooling or 0) > 0 then
+            setStatus("Waiting for Twisted to move")
+        else
+            setStatus(thr.level >= 1 and "Waiting - area unsafe" or ((S.pickSkipped or 0) > 0 and ("Waiting - " .. S.pickSkipped .. " target(s) too risky") or "Searching..."))
         end
-        task.wait(0.3)
+        if thr.level >= 1 and thr.minDist and thr.minDist < 60 and CFG.SmartDodge and not CFG.NoSelfDist then
+            local rp = T.refuge(thr)
+            if rp then M.moveTo(rp, { stop = 4, abort = abortMove, mode = "Dash", precheck = true }) end
+        end
+        -- When all generators are on cooldown, slow the decision loop to prevent repeated scans.
+        task.wait((S.pickCooling or 0) > 0 and 0.85 or 0.3)
     end
 end
 
@@ -1567,8 +1823,8 @@ task.spawn(function()
     while running do
         if hudLabel then
             local s = S.stats
-            hudLabel.Text = string.format("%s  |  %s  |  G%d I%d C%d F%d LB%d", CFG.Enabled and S.status or "OFF",
-                names[S.threat] or "?", s.gens, s.items, s.caps, s.flees, s.lagbacks)
+            hudLabel.Text = string.format("%s  |  %s  |  G%d C%d F%d LB%d", CFG.Enabled and S.status or "OFF",
+                names[S.threat] or "?", s.gens, s.caps, s.flees, s.lagbacks)
         end
         task.wait(0.25)
     end
@@ -1581,6 +1837,7 @@ local function Destroy()
     running = false
     CFG.Enabled = false
     pcall(M.release)
+    pcall(M.setWalls, false)
     for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
     if hud then pcall(function() hud:Destroy() end) end
     if genv.__LabsFarmWindow then pcall(function() genv.__LabsFarmWindow:Destroy() end) end
@@ -1612,29 +1869,27 @@ task.spawn(function()
     Farm:Toggle({ Title = "Labs Auto Farm", Value = false, Callback = function(v) CFG.Enabled = v end })
     Farm:Toggle({ Title = "Auto Skillcheck", Value = true, Callback = function(v) CFG.AutoSkill = v end })
     Farm:Toggle({ Title = "Generators", Value = true, Callback = function(v) CFG.Generators = v end })
-    Farm:Toggle({ Title = "Collect Items", Value = true, Callback = function(v) CFG.Items = v end })
-    Farm:Toggle({ Title = "Collect Capsules", Value = true, Callback = function(v) CFG.Capsules = v end })
+    Farm:Toggle({ Title = "Collect Research Capsules", Value = true, Callback = function(v) CFG.Capsules = v end })
     Farm:Toggle({ Title = "Go To Elevator When Done", Value = true, Callback = function(v) CFG.GoElevator = v end })
-    Farm:Toggle({ Title = "Panic Mode: Teleport To Elevator", Value = true, Callback = function(v) CFG.PanicTP = v end })
-    Farm:Toggle({ Title = "Skip Labs Intro", Value = true, Callback = function(v) CFG.SkipIntro = v end })
+    Farm:Toggle({ Title = "Panic Escape: Teleport To Elevator", Value = true, Callback = function(v) CFG.PanicTP = v end })
 
     local Safe = Window:Tab({ Title = "Safety" })
-    Safe:Toggle({ Title = "Anti-Cheat Safe Mode (stops lag-back)", Value = true, Callback = function(v) CFG.SafeMode = v; if v then CFG.Speed = math.min(CFG.Speed, CFG.SafeSpeed) end end })
     Safe:Toggle({ Title = "Razzle & Dazzle Only React To Sprint", Value = true, Callback = function(v) CFG.RazzleSprintOnly = v end })
     Safe:Toggle({ Title = "Smart Dodge", Value = true, Callback = function(v) CFG.SmartDodge = v end })
-    Safe:Toggle({ Title = "Emergency Teleport (Teleport mode only)", Value = false, Callback = function(v) CFG.EmergencyTP = v end })
     Safe:Toggle({ Title = "Allow Barnaby / StealthLock Slots", Value = true, Callback = function(v) CFG.AllowUnsupported = v end })
-    Safe:Toggle({ Title = "Sink Under Floor When Chased", Value = true, Callback = function(v) CFG.Sink = v end })
-    Safe:Slider({ Title = "Sink Depth", Value = { Min = 6, Max = 40, Default = 14 }, Step = 1, Callback = function(v) CFG.SinkDepth = v end })
-    Safe:Toggle({ Title = "Underground Approach To Generators", Value = true, Callback = function(v) CFG.Underground = v end })
-    Safe:Slider({ Title = "Extra Drop After Sink (0 = off)", Value = { Min = 0, Max = 80, Default = 30 }, Step = 1, Callback = function(v) CFG.SinkDrop = v end })
-    Safe:Slider({ Title = "Sink Speed (lower = slower)", Value = { Min = 3, Max = 30, Default = 10 }, Step = 1, Callback = function(v) CFG.SinkSpeed = v end })
-    Safe:Slider({ Title = "Danger Distance x", Value = { Min = 0.6, Max = 2, Default = 1 }, Step = 0.1, Callback = function(v) CFG.Safety = v end })
-    Safe:Slider({ Title = "Max Target Risk", Value = { Min = 0.4, Max = 3, Default = 1.2 }, Step = 0.1, Callback = function(v) CFG.MaxRisk = v end })
+    Safe:Slider({ Title = "Danger Distance x", Value = { Min = 0.6, Max = 2, Default = 1.3 }, Step = 0.1, Callback = function(v) CFG.Safety = v end })
+    Safe:Slider({ Title = "Max Target Risk", Value = { Min = 0.4, Max = 3, Default = 1.4 }, Step = 0.1, Callback = function(v) CFG.MaxRisk = v end })
+
+    Safe:Toggle({ Title = "Disable Self Distance", Desc = "Auto farm won't check if Twisteds are near you", Value = false, Callback = function(v) CFG.NoSelfDist = v end })
+    Safe:Slider({ Title = "Self Distance (studs)", Value = { Min = 10, Max = 80, Default = 28 }, Step = 1, Callback = function(v) CFG.SelfDist = v end })
+    Safe:Toggle({ Title = "Disable Machine Distance", Desc = "Auto farm won't check if Twisteds are near the machine", Value = false, Callback = function(v) CFG.NoMachineDist = v end })
+    Safe:Slider({ Title = "Machine Distance (studs)", Value = { Min = 10, Max = 80, Default = 40 }, Step = 1, Callback = function(v) CFG.MachineDist = v end })
 
     local Move = Window:Tab({ Title = "Movement" })
-    Move:Dropdown({ Title = "Move Mode", Values = { "Plus", "Dash", "Walk", "Teleport" }, Value = "Plus", Callback = function(v) CFG.Mode = v end })
-    Move:Slider({ Title = "Move Speed (Plus / Dash)", Value = { Min = 12, Max = 80, Default = 24 }, Step = 1, Callback = function(v) CFG.Speed = v end })
+    Move:Dropdown({ Title = "Move Mode", Values = { "Dash", "Plus", "Walk" }, Value = "Dash", Callback = function(v) CFG.Mode = v end })
+    Move:Slider({ Title = "Move Speed (Plus / Dash)", Value = { Min = 12, Max = 20, Default = 20 }, Step = 1, Callback = function(v) CFG.Speed = v end })
+    Move:Toggle({ Title = "Move Through Walls", Value = false, Callback = function(v) M.setWalls(v) end })
+    Move:Paragraph({ Title = "Stability", Desc = "Speed is capped at 20 to reduce lagback and server corrections.", Color = "Red" })
 
     local Misc = Window:Tab({ Title = "Misc" })
     Misc:Toggle({ Title = "Debug Prints", Value = false, Callback = function(v) CFG.Debug = v end })
