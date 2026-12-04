@@ -21,7 +21,11 @@ local CFG = {
     Enabled = false,          
     Generators = true,
     AutoSkill = true,         
-    Capsules = true,          
+    Capsules = true,
+    HealItems = true,
+    Cages = true,
+    DessaDodge = true,
+    AutoHeal = true,          
     SmartDodge = true,
     GoElevator = true,
     PanicTP = true,           
@@ -39,9 +43,10 @@ local CFG = {
     Debug = false,
     ThroughWalls = false,
     NoSelfDist = false,
+    IgnoreDessa = false,
     SelfDist = 28,
     NoMachineDist = false,
-    MachineDist = 40,
+    MachineDist = 25,
 }
 
 
@@ -62,6 +67,7 @@ local S = {
     speedMul = 1,             
     lastLag = 0,
     cool = {},                
+    times = { run = 0, work = 0 },
     stats = { gens = 0, caps = 0, flees = 0, tps = 0, misses = 0, lagbacks = 0 },
     panicEscapeRunning = false,
     pickCooling = 0,
@@ -154,6 +160,15 @@ function U.safety()
     return s
 end
 
+bind(RunService.Heartbeat, function(dt)
+    if not CFG.Enabled then return end
+    if string.find(S.status, "Evading", 1, true) then
+        S.times.run = S.times.run + dt
+    elseif string.find(S.status, "Extracting", 1, true) then
+        S.times.work = S.times.work + dt
+    end
+end)
+
 local function setStatus(t)
     S.status = t
 end
@@ -220,7 +235,7 @@ function W.state()
     return "run"
 end
 
-local MG_RANK = { Original = 0, Circle = 1, MovementTreadmill = 2, Barnaby = 8, StealthLock = 8 }
+local MG_RANK = { Original = 0, Circle = 1, MovementTreadmill = 2, Barnaby = 3, StealthLock = 8 }
 local function suffixFor(i)
     if i == 1 then return "" end
     if i == 2 then return "_Mirror" end
@@ -303,6 +318,41 @@ function W.scanCapsules(room)
             if isCapsule then
                 out[#out + 1] = { model = m, prompt = pr, kind = "capsule", name = m.Name }
             end
+        end
+    end
+    return out
+end
+
+local HEAL_ITEMS = { Bandage = true, HealthKit = true, ExtraHeart = true }
+
+function W.slots()
+    local c = LP.Character
+    local inv = c and c:FindFirstChild("Inventory")
+    local out = {}
+    if inv then
+        for i = 1, 4 do
+            local v = inv:FindFirstChild("Slot" .. i)
+            if v then out[#out + 1] = v end
+        end
+    end
+    return out
+end
+
+function W.hasFreeSlot()
+    for _, v in ipairs(W.slots()) do
+        if v.Value == "None" then return true end
+    end
+    return false
+end
+
+function W.scanHealItems(room)
+    local out = {}
+    local f = room and room:FindFirstChild("Items")
+    if not f or not W.hasFreeSlot() then return out end
+    for _, m in ipairs(f:GetChildren()) do
+        local pr = HEAL_ITEMS[m.Name] and m:FindFirstChildWhichIsA("ProximityPrompt", true)
+        if pr and pr.Enabled then
+            out[#out + 1] = { model = m, prompt = pr, kind = "item", name = m.Name }
         end
     end
     return out
@@ -465,12 +515,28 @@ function T.read(m, now)
             or targetName == LP.DisplayName
     end
 
-    local ht = m:GetAttribute("DessaHuntTarget") or m:GetAttribute("DessaPreferTarget")
-    d.hunted = targetsLocalPlayer(ht)
+    d.hunted = targetsLocalPlayer(m:GetAttribute("DessaHuntTarget"))
+        or targetsLocalPlayer(m:GetAttribute("DessaPreferTarget"))
     local cv = c.chasingValue and c.chasingValue.Value or nil
     d.chaseMe = d.hunted or (d.chasing and (cv == nil or targetsLocalPlayer(cv)))
-    local alarm = m:GetAttribute("DessaAlarmAt")
-    if typeof(alarm) == "Vector3" then d.dest = alarm elseif typeof(alarm) == "CFrame" then d.dest = alarm.Position end
+    -- Dessa can send a Twisted to a machine: Twisted.DessaAlarmTarget == machine.DessaAlarmId
+    local alarmId = m:GetAttribute("DessaAlarmTarget")
+    if type(alarmId) == "number" then
+        local room = W.room()
+        local folder = room and room:FindFirstChild("Generators")
+        for _, g in ipairs(folder and folder:GetChildren() or {}) do
+            if g:GetAttribute("DessaAlarmId") == alarmId then
+                d.dest = U.posOf(g)
+                break
+            end
+        end
+    end
+    d.coerced = m:GetAttribute("DessaCoerced") == true or m:GetAttribute("DessaBreakOffWarn") == true
+    d.controlled = d.coerced or type(alarmId) == "number"
+        or (m:GetAttribute("DessaHuntTarget") or "") ~= ""
+        or (m:GetAttribute("DessaPreferTarget") or "") ~= ""
+    -- actually chasing me, not just ordered by Dessa
+    d.realChase = d.chasing and (cv == nil or targetsLocalPlayer(cv))
     return d
 end
 
@@ -495,7 +561,12 @@ function T.assess(force)
 
     for _, m in ipairs(T.listMonsters(room)) do
         local d = T.read(m, now)
-        if d then
+        -- toggle: leave Dessa-controlled Twisteds out of every check until they chase me
+        -- the Twisted being led to a cage is not treated as a threat
+        -- Dessa does not hurt by standing near: her attacks are dodged separately
+        local isDessa = CFG.DessaDodge and (m:GetAttribute("DessaMode") ~= nil
+            or game:GetService("CollectionService"):HasTag(m, "TwistedDessa"))
+        if d and not isDessa and m ~= S.lureTarget and not (CFG.IgnoreDessa and d.controlled and not d.realChase) then
             local dx, dz = d.pos.X - mp.X, d.pos.Z - mp.Z
             local dist = math.sqrt(dx * dx + dz * dz)
             d.dist = dist
@@ -529,6 +600,7 @@ function T.assess(force)
                     lvl = 1
                 end
                 d.level = lvl
+                d.los = dist < 90 and hasLOS(d.pos + Vector3.new(0, 2, 0), mp, ignore)
                 if lvl > res.level then res.level = lvl; res.worst = d end
                 if d.chaseMe and eta < res.chaseEta then res.chaseEta = eta end
                 if dist < res.minDist then res.minDist = dist end
@@ -537,37 +609,80 @@ function T.assess(force)
             res.mons[#res.mons + 1] = d
         end
     end
+    S.dessaOnMe = false
+    for _, d in ipairs(res.mons) do
+        if d.hunted then S.dessaOnMe = true end
+    end
     if res.level >= 3 or res.chaseEta < 7 * sf then res.leaveGen = true end
     if res.level >= 2 then S.lastDanger = now end
     S.threat = res.level
     return res
 end
 
-function T.shouldEvade(thr)
-    if not thr or CFG.NoSelfDist then return false end
-    if thr.level >= 2 then return true end
+function T.isHot(m)
 
-    for _, m in ipairs(thr.mons or {}) do
         local dist = m.dist
-        if dist and m.level then -- level exists only for same-floor monsters
-            -- small vision = idle Razzle/Blot, so use a tighter radius
-            local close = (m.vision <= 24) and (m.kill + 6) or CFG.SelfDist
-            if dist <= close then return true end
-            if dist <= 75 and (m.chaseMe or m.chasing or m.attacking or (m.approachSpeed or 0) > 3.5) then
+        if dist and m.level then -- same floor only
+            local idleSmall = m.vision <= 24 -- idle Razzle / Blot
+            local range = idleSmall and (m.kill + 6) or CFG.SelfDist
+            if dist <= m.kill + 8 then return true end
+            -- Dessa sent it at me: leave early, even through walls
+            if m.hunted and (dist <= 90 or (m.eta or math.huge) < 8) then return true end
+            -- Dessa sent it to a spot next to me
+            if m.dest and dist <= 80 then
+                local _, root = U.char()
+                if root and U.flat(root.Position, m.dest) <= 30 then return true end
+            end
+            if m.chaseMe and (dist <= 90 or (m.eta or math.huge) < 4) then return true end
+            if m.attacking and dist <= 38 then return true end
+            if m.los and dist <= range then return true end
+            if m.los and not idleSmall and (m.approachSpeed or 0) > 3.5 and dist <= range + 12 then
                 return true
             end
         end
-    end
     return false
 end
 
+-- Twisteds that threatened me recently stay threats after I break line of sight
+local recentThreat = setmetatable({}, { __mode = "k" })
+local MEMORY_SECONDS = 5
+
+function T.shouldEvade(thr)
+    if not thr or CFG.NoSelfDist then return false end
+    local now = os.clock()
+    local evade = false
+    for _, m in ipairs(thr.mons or {}) do
+        if T.isHot(m) then
+            recentThreat[m.model] = now
+            evade = true
+        else
+            local seen = recentThreat[m.model]
+            if seen and m.dist and m.level then
+                local close = m.dist <= math.max(45, CFG.SelfDist + 15)
+                -- still chasing or right next to me: do not forget it yet
+                if close and (m.chasing or m.dist <= m.kill + 20) then
+                    recentThreat[m.model] = now
+                    evade = true
+                elseif close and now - seen < MEMORY_SECONDS then
+                    evade = true
+                end
+            end
+        end
+    end
+    return evade
+end
 
 function T.nearMachine(pos, mons)
     if CFG.NoMachineDist then return false end
     for _, m in ipairs(mons) do
+        if m.dest and U.flat(pos, m.dest) <= CFG.MachineDist then return true end
         if m.level then -- same floor only
             local r = (m.vision <= 24) and (m.kill + 6) or CFG.MachineDist
-            if U.flat(pos, m.pos) <= r then return true end
+            local d = U.flat(pos, m.pos)
+            -- behind a wall only counts when very close
+            if d <= r and (d <= 15 or hasLOS(m.pos + Vector3.new(0, 2, 0), pos + Vector3.new(0, 1, 0), { LP.Character, m.model })) then
+                return true
+            end
         end
     end
     return false
@@ -715,10 +830,17 @@ function T.refuge(thr, avoidPos)
             
             -- Hard filter: Discard any route where the closest approach to a Twisted is unsafe
             if routeRisk == 0 and closestDistance > 16 then
-                local score = endDistance * 2.5 + closestDistance * 0.5 - distance * 0.15
+                local score = math.min(endDistance, 55) * 2.5 + closestDistance * 0.5 - distance * 0.8
 
                 if avoidPos and U.flat(candidate.pos, avoidPos) < 28 then
                     score = -math.huge
+                end
+
+                for _, m in ipairs(thr.mons) do
+                    if score > bestScore and U.flat(m.pos, candidate.pos) < 70
+                        and hasLOS(m.pos + Vector3.new(0, 2, 0), candidate.pos, { LP.Character, m.model }) then
+                        score = score - 45
+                    end
                 end
 
                 if score > bestScore then
@@ -1045,6 +1167,7 @@ function M.moveTo(dest, opts)
         if not hrp then result = "failed"; break end
 
         local now = os.clock()
+        if S.dodging then result = "aborted"; break end
         if opts.abort and opts.abort() then result = "aborted"; break end
         local position = hrp.Position
 
@@ -1179,6 +1302,10 @@ end
 
 function A.leave(model)
     model = model or A.currentEngagedModel()
+    -- Barnaby arcade has its own leave event
+    local arcadeId = model and model:GetAttribute("BarnabyId")
+    local leaveEvent = Events and Events:FindFirstChild("BarnabyLeaveEvent")
+    if arcadeId and leaveEvent then pcall(function() leaveEvent:FireServer(arcadeId) end) end
     if StopPort then pcall(function() StopPort:fire("activated") end) end
     task.wait(0.15)
     if model and model.Parent then
@@ -1237,7 +1364,7 @@ function A.doGen(obj, abortMove, shouldLeave)
             S.stats.gens = S.stats.gens + 1
             return "done"
         end
-        if not U.alive() then return "aborted" end
+        if not U.alive() or S.dodging then return "aborted" end
         local thr = T.assess()
         if CFG.SmartDodge and (shouldLeave(thr) or T.nearMachine(stand, thr.mons)) then
             if A.engaged(gen) then A.leave(gen.model) end
@@ -1279,7 +1406,7 @@ function A.doCapsule(obj, abortMove)
     local pr = obj.prompt
     local p = U.promptPos(pr)
     if not p then return "failed" end
-    setStatus("Collecting capsule")
+    setStatus(obj.kind == "item" and ("Collecting " .. obj.name) or "Collecting capsule")
     local stop = math.max(2.5, (pr.MaxActivationDistance or 6) - 2.2)
     local r = M.moveTo(p, { stop = stop, abort = abortMove, guard = (not CFG.NoSelfDist) and obj.guard or nil, precheck = not CFG.NoSelfDist })
     if r == "blocked" then S.cool[obj.key or pr] = os.clock() + 6 end
@@ -1295,7 +1422,12 @@ function A.doCapsule(obj, abortMove)
         A.fire(pr)
         task.wait(0.2)
     end
-    S.stats.caps = S.stats.caps + 1
+    if obj.kind == "item" then
+        -- if the pickup did not go through, leave it alone for a while
+        if pr.Parent then S.cool[obj.key or pr] = os.clock() + 20 end
+    else
+        S.stats.caps = S.stats.caps + 1
+    end
     return "done"
 end
 
@@ -1377,6 +1509,109 @@ bind(RunService.Heartbeat, function()
         K.tap()
     end
 end)
+
+-- Barnaby arcade: plays the minigame by flapping through the gaps -----------
+do
+    local world, fish, obj, lastScan, lastFlap, lastY, vel = nil, nil, nil, 0, 0, nil, 0
+
+    local function findGame()
+        local pg = LP:FindFirstChild("PlayerGui")
+        if not pg then return nil end
+        for _, d in ipairs(pg:GetDescendants()) do
+            if d:IsA("WorldModel") and not d:FindFirstAncestor("BarnabyLiveMirror") then
+                for _, c in ipairs(d:GetChildren()) do
+                    -- the fish is the invisible 1x1x1 part on the left side
+                    if c:IsA("BasePart") and c.Transparency == 1 and c.Position.X < -1
+                        and (c.Size - Vector3.new(1, 1, 1)).Magnitude < 0.05 then
+                        return d, c
+                    end
+                end
+            end
+        end
+        return nil
+    end
+
+    -- executor API (getgc): the game's own fish object, if available
+    local function findObject(part)
+        if not getgc then return nil end
+        local ok, found = pcall(function()
+            for _, t in ipairs(getgc(true)) do
+                if type(t) == "table" and rawget(t, "Part") == part and rawget(t, "Velocity_Y") ~= nil then
+                    return t
+                end
+            end
+        end)
+        return ok and found or nil
+    end
+
+    -- gap of the next pipe that has not passed the fish yet
+    local function nextGap()
+        local best, bestX, low, high = nil, math.huge, nil, nil
+        for _, m in ipairs(world:GetChildren()) do
+            if m.Name == "ObstacleSet" and m:IsA("Model") then
+                local parts = {}
+                for _, c in ipairs(m:GetChildren()) do
+                    if c:IsA("BasePart") and c ~= m.PrimaryPart and c.Name ~= "BarnabyCoin" then
+                        parts[#parts + 1] = c
+                    end
+                end
+                if #parts >= 2 then
+                    table.sort(parts, function(a, b) return a.Position.Y < b.Position.Y end)
+                    local lower, upper = parts[1], parts[#parts]
+                    local x = lower.Position.X
+                    if x + lower.Size.X / 2 > fish.Position.X - 0.7 and x < bestX then
+                        best, bestX = m, x
+                        low = lower.Position.Y + lower.Size.Y / 2
+                        high = upper.Position.Y - upper.Size.Y / 2
+                    end
+                end
+            end
+        end
+        if best then return low, high end
+        return nil
+    end
+
+    local function flap()
+        if obj then
+            pcall(function() obj:Jump() end)
+        elseif VIM then
+            pcall(function()
+                VIM:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+                VIM:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+            end)
+        end
+    end
+
+    bind(RunService.Heartbeat, function(dt)
+        if not CFG.AutoSkill or not running then return end
+        local now = os.clock()
+        if not fish or not fish.Parent or fish.Parent ~= world then
+            fish, obj, lastY = nil, nil, nil
+            if now - lastScan < 0.5 then return end
+            lastScan = now
+            if not A.currentEngagedModel() then return end
+            world, fish = findGame()
+            if not fish then return end
+            obj = findObject(fish)
+        end
+
+        local y = fish.Position.Y
+        if obj then
+            vel = obj.Velocity_Y * 60
+        elseif lastY and dt > 0 then
+            vel = (y - lastY) / dt
+        end
+        lastY = y
+
+        local low, high = nextGap()
+        local floorY = low and (low + math.min(2, (high - low) * 0.15)) or -3
+        -- flap only while falling: stacked flaps overshoot the gap
+        if y + vel * 0.02 <= floorY and vel <= 5 and now - lastFlap > 0.12 then
+            lastFlap = now
+            flap()
+        end
+    end)
+end
 
 local function onMiss()
     local now = os.clock()
@@ -1474,6 +1709,15 @@ function B.pickObjective(thr, room)
             end
         end
     end
+    if CFG.HealItems then
+        for _, item in ipairs(W.scanHealItems(room)) do
+            local p = U.promptPos(item.prompt)
+            if p then
+                item.key = item.model
+                consider(item, p, item.name == "ExtraHeart" and 140 or 120, 130)
+            end
+        end
+    end
     local best = nil
     for _, o in ipairs(cands) do
         if not best or o.score > best.score then best = o end
@@ -1567,7 +1811,7 @@ function B.evade(thr)
 
             if not threatActive then
                 clearSince = clearSince or now
-                if now - clearSince >= 1.8 then
+                if now - clearSince >= 0.6 then
                     break
                 end
             else
@@ -1597,7 +1841,14 @@ function B.evade(thr)
                             and there > T.riskAt(root.Position, t.mons) + 0.5
                     end,
                     abort = function()
-                        return not running or not U.alive() or B.panicOn()
+                        if not running or not U.alive() or B.panicOn() then return true end
+                        -- stop running as soon as it is safe again
+                        if T.shouldEvade(T.assess()) then
+                            clearSince = nil
+                            return false
+                        end
+                        clearSince = clearSince or os.clock()
+                        return os.clock() - clearSince >= 0.6
                     end,
                 })
 
@@ -1690,6 +1941,749 @@ function B.panicEscape()
 end
 
 
+-- Dessa / Dioda attack dodge ---------------------------------------------
+local Dodge = (function()
+local CFG = {
+	Enabled          = true,
+	Margin           = 4,
+	VerticalReach    = 14,
+	KeepDistance     = true,
+	PersonalSpace    = 12,
+	OnlySubjectMe    = true,
+
+	DessaImpactRadius = 6.5,
+	DessaLandRadius   = 7,
+	DiodaStrikeRadius = 6,
+	DiodaBeamRadius   = 7,
+
+	LockLife   = 2.5,
+	HitLife    = 0.9,
+
+	AwayBias   = 4,
+	Steps      = { 4, 7, 10, 14, 19, 26 },
+	Directions = 24,
+	MaxDodgeSeconds = 3,
+
+	LaneName  = "DessaLungeLaneFill",
+	LaneExtra = 1.5,
+	LaneLife  = 3,
+	LanePoll  = 0.08,
+
+	TweenSpeed     = 60,
+	TweenStyle     = Enum.EasingStyle.Linear,
+	TweenDirection = Enum.EasingDirection.Out,
+
+	UI    = false,
+	Debug = false,
+}
+
+local env = (getgenv and getgenv()) or _G
+if env.__DessaDodge and env.__DessaDodge.destroy then
+	pcall(env.__DessaDodge.destroy)
+end
+
+local Players           = game:GetService("Players")
+local RunService        = game:GetService("RunService")
+local CollectionService = game:GetService("CollectionService")
+local Workspace         = game:GetService("Workspace")
+
+local LP = Players.LocalPlayer
+local BIND_NAME = "DessaDodgeMove"
+
+local conns   = {}
+local alive   = true
+local function track(c) conns[#conns + 1] = c return c end
+
+local enabled   = CFG.Enabled
+local monsters  = {}
+local hazards   = {}
+local dodgeCount = 0
+
+local dodging   = false
+local target    = nil
+local dodgeEnds = 0
+local lastPlan  = 0
+
+local debugParts = {}
+local gui, button
+local refreshButton = function() end
+
+pcall(function() RunService:UnbindFromRenderStep(BIND_NAME) end)
+
+local function clock() return os.clock() end
+
+local function num(v, fallback)
+	if type(v) == "number" then return v end
+	return fallback
+end
+
+local function getChar()
+	local c = LP.Character
+	if not c then return end
+	local hum  = c:FindFirstChildOfClass("Humanoid")
+	local root = c:FindFirstChild("HumanoidRootPart")
+	if hum and root and hum.Health > 0 then return c, hum, root end
+end
+
+local function monsterRoot(m)
+	return m:FindFirstChild("HumanoidRootPart") or m:FindFirstChild("RootPart") or m.PrimaryPart
+end
+
+local function flat(v) return Vector3.new(v.X, 0, v.Z) end
+
+local function addPoint(pos, radius, life, label)
+	hazards[#hazards + 1] = {
+		kind = "point", a = pos, r = radius, label = label,
+		expires = clock() + life,
+	}
+end
+
+local function addBeam(a, b, radius, life, label)
+	hazards[#hazards + 1] = {
+		kind = "beam", a = a, b = b, r = radius, label = label,
+		expires = clock() + life,
+	}
+end
+
+local function segDistance(p, a, b)
+	local ab = b - a
+	local len2 = ab:Dot(ab)
+	if len2 < 1e-6 then return (p - a).Magnitude end
+	local t = math.clamp((p - a):Dot(ab) / len2, 0, 1)
+	return (p - (a + ab * t)).Magnitude
+end
+
+local function clearanceAt(p, t)
+	local worst = math.huge
+	local margin = CFG.Margin
+
+	for i = 1, #hazards do
+		local h = hazards[i]
+		if h.expires > t then
+			local d
+			if h.kind == "point" then
+				if math.abs(p.Y - h.a.Y) <= CFG.VerticalReach then
+					d = (flat(p) - flat(h.a)).Magnitude
+				end
+			elseif h.kind == "lane" then
+				local ok, cf, size = pcall(function() return h.part.CFrame, h.part.Size end)
+				if ok then
+					local rel = cf:PointToObjectSpace(p)
+					if math.abs(rel.Y) <= size.Y / 2 + CFG.VerticalReach then
+						local dx = math.abs(rel.X) - size.X / 2
+						local dz = math.abs(rel.Z) - size.Z / 2
+						if dx <= 0 and dz <= 0 then
+							d = math.max(dx, dz)
+						else
+							d = math.sqrt(math.max(dx, 0) ^ 2 + math.max(dz, 0) ^ 2)
+						end
+					end
+				end
+			else
+				d = segDistance(p, h.a, h.b)
+			end
+			if d then
+				local c = d - (h.r + margin)
+				if c < worst then worst = c end
+			end
+		end
+	end
+
+	if CFG.KeepDistance then
+		local myName = LP.Character and LP.Character.Name
+		for m, info in pairs(monsters) do
+			if m.Parent then
+				local mode = m:GetAttribute(info.prefix .. "Mode")
+				local subject = m:GetAttribute(info.prefix .. "Subject")
+				local aggro = info.aggro[mode] == true
+				if aggro and (not CFG.OnlySubjectMe or subject == myName) then
+					local r = monsterRoot(m)
+					if r then
+						local d = (flat(p) - flat(r.Position)).Magnitude
+						local c = d - CFG.PersonalSpace
+						if c < worst then worst = c end
+					end
+				end
+			end
+		end
+	end
+
+	return worst
+end
+
+local function nearestThreatCenter(p, t)
+	local best, bestD
+	for i = 1, #hazards do
+		local h = hazards[i]
+		if h.expires > t then
+			local c = h.a
+			if h.kind == "lane" then
+				local ok, pos = pcall(function() return h.part.Position end)
+				if ok then c = pos end
+			elseif h.kind == "beam" then
+				c = (h.a + h.b) * 0.5
+			end
+			local d = (flat(p) - flat(c)).Magnitude
+			if not bestD or d < bestD then best, bestD = c, d end
+		end
+	end
+	if CFG.KeepDistance then
+		local myName = LP.Character and LP.Character.Name
+		for m, info in pairs(monsters) do
+			if m.Parent and info.aggro[m:GetAttribute(info.prefix .. "Mode")]
+				and (not CFG.OnlySubjectMe or m:GetAttribute(info.prefix .. "Subject") == myName) then
+				local r = monsterRoot(m)
+				if r then
+					local d = (flat(p) - flat(r.Position)).Magnitude
+					if not bestD or d < bestD then best, bestD = r.Position, d end
+				end
+			end
+		end
+	end
+	return best
+end
+
+local SPECS = {
+	Dessa = {
+		aggro = { Hunting = true, Diving = true, Crouching = true, Lunging = true,
+		          Throwing = true, Approaching = true, Shrieking = true },
+		events = {
+			{ seq = "LockSeq",   at = "LockAt",   life = function(m) return CFG.LockLife end },
+			{ seq = "DashSeq",   at = "DashAt",   life = function(m) return num(m:GetAttribute("DessaDashSeconds"), 0.4) + 0.6 end },
+			{ seq = "LandSeq",   at = "LandAt",   life = function() return CFG.HitLife end, radius = function() return CFG.DessaLandRadius end },
+			{ seq = "ImpactSeq", at = "ImpactAt", life = function() return CFG.HitLife end },
+			{ seq = "SmashSeq",  at = "SmashAt",  life = function() return CFG.HitLife end },
+			{ seq = "BoltSeq",   at = "BoltAt",   life = function() return CFG.HitLife end },
+		},
+		radius = function(m) return num(m:GetAttribute("DessaImpactRadius"), CFG.DessaImpactRadius) end,
+	},
+	Dioda = {
+		aggro = { Charging = true, Breaching = true, Dropping = true, Beaming = true, Striking = true },
+		events = {
+			{ seq = "LockSeq",      at = "LockAt",      life = function(m) return num(m:GetAttribute("DiodaLockSeconds"), 1.5) + 0.5 end },
+			{ seq = "LaunchSeq",    at = "LaunchAt",    life = function(m) return num(m:GetAttribute("DiodaLaunchSeconds"), 1) + 0.6 end },
+			{ seq = "BoltSeq",      at = "BoltAt",      life = function() return 1.0 end,
+			  radius = function(m) return num(m:GetAttribute("DiodaStrikeRadius"), CFG.DiodaStrikeRadius)
+			                         + num(m:GetAttribute("DiodaBoltSpread"), 0) end },
+			{ seq = "RodStrikeSeq", at = "RodStrikeAt", life = function() return 1.0 end },
+			{ seq = "ImpactSeq",    at = "ImpactAt",    life = function() return CFG.HitLife end },
+			{ seq = "SmashSeq",     at = "SmashAt",     life = function() return CFG.HitLife end },
+		},
+		radius = function(m) return num(m:GetAttribute("DiodaStrikeRadius"), CFG.DiodaStrikeRadius) end,
+	},
+}
+
+local function hookMonster(model, prefix)
+	if monsters[model] then return end
+	local spec = SPECS[prefix]
+	local info = { prefix = prefix, aggro = spec.aggro, cons = {} }
+	monsters[model] = info
+
+	for _, ev in ipairs(spec.events) do
+		local attrSeq = prefix .. ev.seq
+		local attrAt  = prefix .. ev.at
+		local c = model:GetAttributeChangedSignal(attrSeq):Connect(function()
+			if not alive then return end
+			local pos = model:GetAttribute(attrAt)
+			if typeof(pos) ~= "Vector3" then return end
+			local r = (ev.radius and ev.radius(model)) or spec.radius(model)
+			addPoint(pos, r, ev.life(model), prefix .. ev.seq)
+		end)
+		info.cons[#info.cons + 1] = c
+	end
+
+	if prefix == "Dioda" then
+		local c = model:GetAttributeChangedSignal("DiodaBeamSeq"):Connect(function()
+			if not alive then return end
+			local a = model:GetAttribute("DiodaBeamFrom")
+			local b = model:GetAttribute("DiodaBeamTo")
+			local secs = num(model:GetAttribute("DiodaBeamSeconds"), 0)
+			if typeof(a) == "Vector3" and typeof(b) == "Vector3" and secs > 0 then
+				addBeam(a, b, num(model:GetAttribute("DiodaStrikeRadius"), CFG.DiodaBeamRadius),
+					secs + 0.3, "DiodaBeam")
+			end
+		end)
+		info.cons[#info.cons + 1] = c
+	end
+
+	info.cons[#info.cons + 1] = model.Destroying:Connect(function()
+		for _, c in ipairs(info.cons) do c:Disconnect() end
+		monsters[model] = nil
+	end)
+end
+
+local function classify(inst)
+	if not inst:IsA("Model") then return nil end
+	if CollectionService:HasTag(inst, "TwistedDioda") then return "Dioda" end
+	if CollectionService:HasTag(inst, "TwistedDessa") then return "Dessa" end
+	if inst:GetAttribute("DiodaMode") ~= nil then return "Dioda" end
+	if inst:GetAttribute("DessaMode") ~= nil then return "Dessa" end
+	return nil
+end
+
+local function tryHook(inst)
+	local p = classify(inst)
+	if p then hookMonster(inst, p) end
+end
+
+for _, tag in ipairs({ "TwistedDessa", "TwistedDioda" }) do
+	for _, inst in ipairs(CollectionService:GetTagged(tag)) do tryHook(inst) end
+	track(CollectionService:GetInstanceAddedSignal(tag):Connect(tryHook))
+end
+
+local function sweepRooms()
+	local room = Workspace:FindFirstChild("CurrentRoom")
+	if not room then return end
+	for _, r in ipairs(room:GetChildren()) do
+		local mons = r:FindFirstChild("Monsters")
+		if mons then
+			for _, m in ipairs(mons:GetChildren()) do tryHook(m) end
+		end
+	end
+end
+sweepRooms()
+task.spawn(function()
+	while alive do
+		task.wait(2)
+		pcall(sweepRooms)
+	end
+end)
+
+local laneSeen = setmetatable({}, { __mode = "k" })
+
+local function isLane(i)
+	return i.Name == CFG.LaneName and i:IsA("BasePart")
+end
+
+local function addLane(part)
+	local ok, cf = pcall(function() return part.CFrame end)
+	if not ok then return end
+	local t = clock()
+	local last = laneSeen[part]
+
+	if last and (last.cf.Position - cf.Position).Magnitude < 1 and t - last.t < CFG.LaneLife then
+		return
+	end
+	laneSeen[part] = { cf = cf, t = t }
+	hazards[#hazards + 1] = {
+		kind = "lane", part = part, a = cf.Position, r = CFG.LaneExtra,
+		label = "DessaLungeLane", expires = t + CFG.LaneLife,
+	}
+end
+
+track(Workspace.DescendantAdded:Connect(function(i)
+	if alive and isLane(i) then addLane(i) end
+end))
+
+if getnilinstances then
+	task.spawn(function()
+		while alive do
+			pcall(function()
+				for _, i in ipairs(getnilinstances()) do
+					if isLane(i) then addLane(i) end
+				end
+			end)
+			task.wait(CFG.LanePoll)
+		end
+	end)
+end
+
+local function castParams()
+	local p = RaycastParams.new()
+	p.FilterType = Enum.RaycastFilterType.Exclude
+	p.RespectCanCollide = true
+	local ex = {}
+	for _, pl in ipairs(Players:GetPlayers()) do
+		if pl.Character then ex[#ex + 1] = pl.Character end
+	end
+	for m in pairs(monsters) do ex[#ex + 1] = m end
+	for _, d in ipairs(debugParts) do ex[#ex + 1] = d end
+	p.FilterDescendantsInstances = ex
+	return p
+end
+
+local function pathClear(params, from, to)
+	local o = from + Vector3.new(0, 1.5, 0)
+	local d = (to - from)
+	local hit = Workspace:Raycast(o, d + d.Unit * 1.5, params)
+	return hit == nil
+end
+
+local function groundOk(params, q, origin)
+	local hit = Workspace:Raycast(q + Vector3.new(0, 3, 0), Vector3.new(0, -16, 0), params)
+	return hit ~= nil and hit.Position.Y > origin.Y - 8
+end
+
+local function planEscape(P, t)
+	local params = castParams()
+	local c0 = clearanceAt(P, t)
+	local center = nearestThreatCenter(P, t)
+	local away
+	if center and (flat(P) - flat(center)).Magnitude > 0.1 then
+		away = flat(P - center).Unit
+	else
+		away = Vector3.new(0, 0, 1)
+	end
+
+	local best, bestScore
+	local N = CFG.Directions
+	for i = 0, N - 1 do
+		local ang = (i / N) * math.pi * 2
+		local dir = Vector3.new(math.cos(ang), 0, math.sin(ang))
+		for _, d in ipairs(CFG.Steps) do
+			local q = P + dir * d
+			if clearanceAt(q, t) >= 0.5 then
+				local mid = P + dir * (d * 0.5)
+
+				if clearanceAt(mid, t) >= c0 - 0.5
+					and pathClear(params, P, q)
+					and groundOk(params, q, P) then
+					local score = d + (1 - dir:Dot(away)) * CFG.AwayBias
+					if not bestScore or score < bestScore then
+						best, bestScore = q, score
+					end
+				end
+				break
+			end
+		end
+	end
+
+	if best then return best end
+
+	if center then
+		local q = P + away * 12
+		if pathClear(params, P, q) then return q end
+		return P + away * 4
+	end
+	return nil
+end
+
+local TweenService = game:GetService("TweenService")
+local activeTween
+
+local function stopDodge()
+	if activeTween then
+		pcall(function() activeTween:Cancel() end)
+		activeTween = nil
+	end
+	dodging = false
+	target = nil
+	S.dodging = false
+end
+
+local function startDodge(q)
+	local _, hum, root = getChar()
+	if not hum then return end
+
+	if dodging and target and (q - target).Magnitude < 3 then return end
+
+	if activeTween then
+		pcall(function() activeTween:Cancel() end)
+		activeTween = nil
+	end
+
+	if not dodging then
+		dodgeCount = dodgeCount + 1
+		refreshButton()
+		-- step off the machine first so the dodge can move me
+		local engaged = A.currentEngagedModel()
+		if engaged then task.spawn(A.leave, engaged) end
+	end
+	dodging = true
+	S.dodging = true
+	target = q
+	dodgeEnds = clock() + CFG.MaxDodgeSeconds
+
+	local from = root.Position
+
+	local goal = Vector3.new(q.X, from.Y, q.Z)
+	local dist = (goal - from).Magnitude
+	local time = math.max(dist / CFG.TweenSpeed, 0.06)
+
+	pcall(function() root.AssemblyLinearVelocity = Vector3.zero end)
+	local tw = TweenService:Create(
+		root,
+		TweenInfo.new(time, CFG.TweenStyle, CFG.TweenDirection),
+		{ CFrame = CFrame.new(goal) * root.CFrame.Rotation }
+	)
+	activeTween = tw
+	tw.Completed:Connect(function()
+		if activeTween == tw then
+			activeTween = nil
+			dodging = false
+			target = nil
+			S.dodging = false
+		end
+	end)
+	tw:Play()
+end
+
+local function clearDebug()
+	for _, p in ipairs(debugParts) do p:Destroy() end
+	table.clear(debugParts)
+end
+
+local function drawDebug(t)
+	clearDebug()
+	for _, h in ipairs(hazards) do
+		if h.expires > t then
+			local p = Instance.new("Part")
+			p.Anchored, p.CanCollide, p.CanQuery, p.CanTouch = true, false, false, false
+			p.Material, p.Color, p.Transparency = Enum.Material.Neon, Color3.fromRGB(255, 60, 60), 0.7
+			if h.kind == "point" then
+				p.Shape = Enum.PartType.Cylinder
+				p.Size = Vector3.new(0.2, (h.r + CFG.Margin) * 2, (h.r + CFG.Margin) * 2)
+				p.CFrame = CFrame.new(h.a) * CFrame.Angles(0, 0, math.pi / 2)
+			elseif h.kind == "lane" then
+				local ok, cf, size = pcall(function() return h.part.CFrame, h.part.Size end)
+				if ok then
+					local e = (CFG.LaneExtra + CFG.Margin) * 2
+					p.Size = Vector3.new(size.X + e, 0.2, size.Z + e)
+					p.CFrame = cf
+				end
+			else
+				local len = (h.b - h.a).Magnitude
+				p.Size = Vector3.new(h.r * 2, h.r * 2, math.max(len, 0.1))
+				p.CFrame = CFrame.lookAt((h.a + h.b) / 2, h.b)
+			end
+			p.Parent = Workspace
+			debugParts[#debugParts + 1] = p
+		end
+	end
+end
+
+track(RunService.Heartbeat:Connect(function()
+	if not alive then return end
+	local t = clock()
+
+	for i = #hazards, 1, -1 do
+		if hazards[i].expires <= t then table.remove(hazards, i) end
+	end
+
+	if CFG.Debug then drawDebug(t) elseif #debugParts > 0 then clearDebug() end
+
+	if not enabled then
+		if dodging then stopDodge() end
+		return
+	end
+
+	local _, hum, root = getChar()
+	if not hum then
+		if dodging then stopDodge() end
+		return
+	end
+
+	local P = root.Position
+	local c = clearanceAt(P, t)
+
+	if c >= 0.5 then
+		if dodging then stopDodge() end
+		return
+	end
+
+	if dodging and t > dodgeEnds then
+		stopDodge()
+		return
+	end
+
+	if t - lastPlan >= 0.1 then
+		lastPlan = t
+		local q = planEscape(P, t)
+		if q then startDodge(q) end
+	end
+end))
+
+refreshButton = function()
+	if not button then return end
+	button.Text = (enabled and "Dodge: ON" or "Dodge: OFF") .. " | " .. dodgeCount
+	button.BackgroundColor3 = enabled and Color3.fromRGB(46, 160, 90) or Color3.fromRGB(160, 55, 55)
+end
+
+if CFG.UI then
+	pcall(function()
+		gui = Instance.new("ScreenGui")
+		gui.Name = "DessaDodgeUI"
+		gui.ResetOnSpawn = false
+		gui.DisplayOrder = 50
+		local ok = pcall(function() gui.Parent = (gethui and gethui()) or game:GetService("CoreGui") end)
+		if not ok or not gui.Parent then gui.Parent = LP:WaitForChild("PlayerGui") end
+
+		button = Instance.new("TextButton")
+		button.Size = UDim2.fromOffset(150, 38)
+		button.Position = UDim2.new(1, -162, 0, 70)
+		button.BorderSizePixel = 0
+		button.TextColor3 = Color3.new(1, 1, 1)
+		button.Font = Enum.Font.GothamBold
+		button.TextSize = 14
+		button.AutoButtonColor = true
+		button.Parent = gui
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 10)
+		corner.Parent = button
+
+		button.Activated:Connect(function()
+			enabled = not enabled
+			if not enabled then stopDodge() end
+			refreshButton()
+		end)
+		refreshButton()
+	end)
+end
+
+local api = {}
+function api.toggle(v)
+	if v == nil then enabled = not enabled else enabled = v and true or false end
+	if not enabled then stopDodge() end
+	refreshButton()
+	return enabled
+end
+api.config = CFG
+function api.destroy()
+	alive = false
+	stopDodge()
+	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+	for _, info in pairs(monsters) do
+		for _, c in ipairs(info.cons) do pcall(function() c:Disconnect() end) end
+	end
+	clearDebug()
+	if gui then gui:Destroy() end
+	if env.__DessaDodge == api then env.__DessaDodge = nil end
+end
+env.__DessaDodge = api
+
+return api
+end)()
+
+-- Containment Cage floors ------------------------------------------------
+local C = { usedSites = setmetatable({}, { __mode = "k" }) }
+
+function C.sites(room)
+    local f = room and room:FindFirstChild("CageCaptureSites")
+    return f and f:GetChildren() or {}
+end
+
+function C.done()
+    return Info ~= nil and Info:GetAttribute("ObjectiveComplete") == true
+end
+
+function C.active(room)
+    if #C.sites(room) == 0 then return false end
+    local _, total = W.scanGens(room)
+    return total == 0
+end
+
+-- the game marks the target with a white outline that shows through walls
+function C.isMarked(model)
+    for _, h in ipairs(model:GetDescendants()) do
+        if h:IsA("Highlight") and h.Enabled and h.DepthMode == Enum.HighlightDepthMode.AlwaysOnTop
+            and h.OutlineTransparency < 0.9 then
+            local c = h.OutlineColor
+            if c.R > 0.85 and c.G > 0.85 and c.B > 0.85 then return true end
+        end
+    end
+    return false
+end
+
+function C.root(model)
+    return model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+end
+
+function C.caged(model, room)
+    local r = C.root(model)
+    if not r then return true end
+    for _, site in ipairs(C.sites(room)) do
+        if U.flat(r.Position, site:GetPivot().Position) < 6 and r.AssemblyLinearVelocity.Magnitude < 1 then
+            C.usedSites[site] = true
+            return true
+        end
+    end
+    return false
+end
+
+-- marked Twisted first; with no mark, keep the current one or take the nearest
+function C.pickTarget(room, me)
+    local current, nearest, best = nil, nil, math.huge
+    for _, m in ipairs(T.listMonsters(room)) do
+        local r = C.root(m)
+        if r and not C.caged(m, room) then
+            if C.isMarked(m) then return m, true end
+            if m == S.lureTarget then current = m end
+            local d = U.flat(r.Position, me)
+            if d < best then nearest, best = m, d end
+        end
+    end
+    return current or nearest, false
+end
+
+function C.pickSite(room, from)
+    local best, bestDist = nil, math.huge
+    for _, site in ipairs(C.sites(room)) do
+        if not C.usedSites[site] then
+            local d = U.flat(site:GetPivot().Position, from)
+            if d < bestDist then best, bestDist = site, d end
+        end
+    end
+    return best
+end
+
+function C.step(room)
+    local _, hrp, hum = U.char()
+    if not hrp then return end
+    local target, marked = C.pickTarget(room, hrp.Position)
+    S.lureTarget = target
+    local root = target and C.root(target)
+    if not root then
+        setStatus("Cage floor - no Twisted to lead")
+        task.wait(0.4)
+        return
+    end
+
+    local site = C.pickSite(room, root.Position)
+    if not site then
+        table.clear(C.usedSites)
+        task.wait(0.4)
+        return
+    end
+
+    local info = T.read(target, os.clock())
+    if not info then task.wait(0.2); return end
+    local cage = site:GetPivot().Position
+    local gap = U.flat(hrp.Position, root.Position)
+    local goal, stop
+
+    if not info.realChase then
+        -- get its attention without walking into it
+        setStatus(marked and "Cage - getting target's attention" or "Cage - getting a Twisted's attention")
+        goal, stop = root.Position, math.max(info.kill + 14, 18)
+        if gap <= stop then task.wait(0.2); return end
+    else
+        -- stand on the far side of the cage so it has to cross the pad
+        local away = Vector3.new(cage.X - root.Position.X, 0, cage.Z - root.Position.Z)
+        away = away.Magnitude > 1 and away.Unit or Vector3.new(1, 0, 0)
+        goal, stop = Vector3.new(cage.X, hrp.Position.Y, cage.Z) + away * 10, 2.5
+        if gap > 40 and U.flat(hrp.Position, cage) < U.flat(root.Position, cage) then
+            setStatus("Cage - waiting for Twisted to catch up")
+            task.wait(0.2)
+            return
+        end
+        setStatus("Cage - leading Twisted into cage")
+    end
+
+    local t0 = os.clock()
+    local result = M.moveTo(goal, {
+        mode = "Dash",
+        stop = stop,
+        abort = function()
+            return not running or B.panicOn() or os.clock() - t0 > 0.5
+                or (CFG.SmartDodge and T.shouldEvade(T.assess()))
+        end,
+    })
+    if result == "blocked" or result == "failed" then
+        hum:MoveTo(goal)
+        task.wait(0.3)
+    end
+end
+
 function B.tick()
     if not CFG.Enabled then setStatus("Paused"); return end
     local st = W.state()
@@ -1710,6 +2704,8 @@ function B.tick()
         return
     end
 
+    if S.dodging then setStatus("Dodging attack"); task.wait(0.1); return end
+
     local room = W.room()
     local thr = T.assess()
     if CFG.SmartDodge and T.shouldEvade(thr) then
@@ -1717,11 +2713,22 @@ function B.tick()
         return
     end
 
+    local cageDone = false
+    if CFG.Cages and C.active(room) then
+        if not C.done() then
+            C.step(room)
+            return
+        end
+        cageDone = true
+    end
+    S.lureTarget = nil
+
     local obj, gensDone = B.pickObjective(thr, room)
+    gensDone = gensDone or cageDone
     local abortMove = function()
         return B.panicOn() or (CFG.SmartDodge and T.shouldEvade(T.assess()))
     end
-    local shouldLeave = function(t) return B.panicOn() or (not CFG.NoSelfDist and (t.leaveGen or T.shouldEvade(t))) end
+    local shouldLeave = function(t) return B.panicOn() or T.shouldEvade(t) end
 
     if obj then
         S.patienceFrom = os.clock()
@@ -1747,7 +2754,7 @@ function B.tick()
         else
             setStatus(thr.level >= 1 and "Waiting - area unsafe" or ((S.pickSkipped or 0) > 0 and ("Waiting - " .. S.pickSkipped .. " target(s) too risky") or "Searching..."))
         end
-        if thr.level >= 1 and thr.minDist and thr.minDist < 60 and CFG.SmartDodge and not CFG.NoSelfDist then
+        if thr.level >= 1 and thr.minDist and thr.minDist < CFG.SelfDist and CFG.SmartDodge and not CFG.NoSelfDist then
             local rp = T.refuge(thr)
             if rp then M.moveTo(rp, { stop = 4, abort = abortMove, mode = "Dash", precheck = true }) end
         end
@@ -1755,6 +2762,39 @@ function B.tick()
         task.wait((S.pickCooling or 0) > 0 and 0.85 or 0.3)
     end
 end
+
+-- use ExtraHeart right away; Bandage / HealthKit only when injured
+function A.useItems()
+    local char, _, hum = U.char()
+    local event = Events and Events:FindFirstChild("ItemEvent")
+    if not char or not event or not U.alive() then return end
+
+    local found = {}
+    for _, v in ipairs(W.slots()) do
+        if (v.Value == "ExtraHeart" or v.Value == "Bandage" or v.Value == "HealthKit") then found[v.Value] = found[v.Value] or v end
+    end
+
+    local slot = found.ExtraHeart
+    if not slot then
+        local missing = hum.MaxHealth - hum.Health
+        if missing >= 2 then
+            slot = found.HealthKit or found.Bandage
+        elseif missing >= 1 then
+            slot = found.Bandage or found.HealthKit
+        end
+    end
+    if slot then
+        pcall(function() event:InvokeServer(char, slot) end)
+        task.wait(1.5)
+    end
+end
+
+task.spawn(function()
+    while running do
+        if CFG.AutoHeal and W.state() == "run" then pcall(A.useItems) end
+        task.wait(0.4)
+    end
+end)
 
 task.spawn(function()
     while running do
@@ -1773,6 +2813,7 @@ end)
 local function resetRun()
     S.target = nil
     S.misses = {}
+    S.lureTarget = nil
     S.alertUntil = 0
     S.patienceFrom = os.clock()
     cache = nil
@@ -1800,7 +2841,7 @@ do
         local f = Instance.new("Frame")
         f.AnchorPoint = Vector2.new(0.5, 0)
         f.Position = UDim2.new(0.5, 0, 0, 8)
-        f.Size = UDim2.fromOffset(340, 30)
+        f.Size = UDim2.fromOffset(440, 30)
         f.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
         f.BackgroundTransparency = 0.1
         f.Parent = hud
@@ -1823,8 +2864,8 @@ task.spawn(function()
     while running do
         if hudLabel then
             local s = S.stats
-            hudLabel.Text = string.format("%s  |  %s  |  G%d C%d F%d LB%d", CFG.Enabled and S.status or "OFF",
-                names[S.threat] or "?", s.gens, s.caps, s.flees, s.lagbacks)
+            hudLabel.Text = string.format("%s%s  |  %s  |  G%d C%d F%d LB%d  |  run %ds work %ds", CFG.Enabled and S.status or "OFF", S.dessaOnMe and " (DESSA ON YOU)" or "",
+                names[S.threat] or "?", s.gens, s.caps, s.flees, s.lagbacks, math.floor(S.times.run), math.floor(S.times.work))
         end
         task.wait(0.25)
     end
@@ -1838,6 +2879,7 @@ local function Destroy()
     CFG.Enabled = false
     pcall(M.release)
     pcall(M.setWalls, false)
+    if Dodge then pcall(Dodge.destroy) end
     for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
     if hud then pcall(function() hud:Destroy() end) end
     if genv.__LabsFarmWindow then pcall(function() genv.__LabsFarmWindow:Destroy() end) end
@@ -1873,27 +2915,28 @@ task.spawn(function()
     Farm:Toggle({ Title = "Go To Elevator When Done", Value = true, Callback = function(v) CFG.GoElevator = v end })
     Farm:Toggle({ Title = "Panic Escape: Teleport To Elevator", Value = true, Callback = function(v) CFG.PanicTP = v end })
 
+    Farm:Toggle({ Title = "Collect Healing Items", Desc = "ExtraHeart, Medkit, Bandage", Value = true, Callback = function(v) CFG.HealItems = v end })
+    Farm:Toggle({ Title = "Auto Use Healing Items", Desc = "Medkit / Bandage only when injured", Value = true, Callback = function(v) CFG.AutoHeal = v end })
+
+    Farm:Toggle({ Title = "Cage Floors: Lead Twisted", Desc = "Leads the outlined Twisted (or nearest) into a Containment Cage", Value = true, Callback = function(v) CFG.Cages = v; if not v then S.lureTarget = nil end end })
+    Farm:Button({ Title = "Print Cage Info", Desc = "Prints Twisted outlines to the console", Callback = function()
+        for _, m in ipairs(T.listMonsters(W.room())) do
+            print("[Cage]", m.Name, "marked:", C.isMarked(m))
+            for _, h in ipairs(m:GetDescendants()) do
+                if h:IsA("Highlight") then
+                    print("[Cage]    ", h.Name, h.Enabled, h.DepthMode.Name, tostring(h.OutlineColor), h.OutlineTransparency)
+                end
+            end
+        end
+        print("[Cage] ObjectiveComplete:", Info and Info:GetAttribute("ObjectiveComplete"))
+    end })
+
     local Safe = Window:Tab({ Title = "Safety" })
     Safe:Toggle({ Title = "Razzle & Dazzle Only React To Sprint", Value = true, Callback = function(v) CFG.RazzleSprintOnly = v end })
     Safe:Toggle({ Title = "Smart Dodge", Value = true, Callback = function(v) CFG.SmartDodge = v end })
-    Safe:Toggle({ Title = "Allow Barnaby / StealthLock Slots", Value = true, Callback = function(v) CFG.AllowUnsupported = v end })
+    Safe:Toggle({ Title = "Allow StealthLock Slots", Value = true, Callback = function(v) CFG.AllowUnsupported = v end })
     Safe:Slider({ Title = "Danger Distance x", Value = { Min = 0.6, Max = 2, Default = 1.3 }, Step = 0.1, Callback = function(v) CFG.Safety = v end })
     Safe:Slider({ Title = "Max Target Risk", Value = { Min = 0.4, Max = 3, Default = 1.4 }, Step = 0.1, Callback = function(v) CFG.MaxRisk = v end })
 
-    Safe:Toggle({ Title = "Disable Self Distance", Desc = "Auto farm won't check if Twisteds are near you", Value = false, Callback = function(v) CFG.NoSelfDist = v end })
-    Safe:Slider({ Title = "Self Distance (studs)", Value = { Min = 10, Max = 80, Default = 28 }, Step = 1, Callback = function(v) CFG.SelfDist = v end })
-    Safe:Toggle({ Title = "Disable Machine Distance", Desc = "Auto farm won't check if Twisteds are near the machine", Value = false, Callback = function(v) CFG.NoMachineDist = v end })
-    Safe:Slider({ Title = "Machine Distance (studs)", Value = { Min = 10, Max = 80, Default = 40 }, Step = 1, Callback = function(v) CFG.MachineDist = v end })
-
-    local Move = Window:Tab({ Title = "Movement" })
-    Move:Dropdown({ Title = "Move Mode", Values = { "Dash", "Plus", "Walk" }, Value = "Dash", Callback = function(v) CFG.Mode = v end })
-    Move:Slider({ Title = "Move Speed (Plus / Dash)", Value = { Min = 12, Max = 20, Default = 20 }, Step = 1, Callback = function(v) CFG.Speed = v end })
-    Move:Toggle({ Title = "Move Through Walls", Value = false, Callback = function(v) M.setWalls(v) end })
-    Move:Paragraph({ Title = "Stability", Desc = "Speed is capped at 20 to reduce lagback and server corrections.", Color = "Red" })
-
-    local Misc = Window:Tab({ Title = "Misc" })
-    Misc:Toggle({ Title = "Debug Prints", Value = false, Callback = function(v) CFG.Debug = v end })
-    Misc:Button({ Title = "Unload Script", Callback = Destroy })
-
-    pcall(function() WindUI:Notify({ Title = "Labs Farm", Content = "Loaded - enable Labs Auto Farm", Duration = 4 }) end)
-end)
+    Safe:Toggle({ Title = "Dodge Dessa Attacks", Desc = "Ignores her being near and dodges her attacks (also Dioda's)", Value = true, Callback = function(v) CFG.DessaDodge = v; Dodge.toggle(v) end })
+    Safe:Toggle({ Title = "Ignore Dessa's Control", Desc = "Keep farming near Twisteds Dessa controls; escape only whe
